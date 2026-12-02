@@ -3419,6 +3419,7 @@ function driverDaysSheet(d, { drivers = [], orders = [], expenses = [], notes = 
       ["Зарплата за месяц", earned],
       ["Выплачено", wageM],
       ["Осталось выплатить", left],
+      ...(wageM > earned ? [["Переплата", wageM - earned]] : []),
       ...(extraM ? [["Доплаты (не в зарплате)", extraM]] : []),
       ...(sv.watchKg ? [["На контроле, кг (без оплаты)", sv.watchKg]] : []),
     ];
