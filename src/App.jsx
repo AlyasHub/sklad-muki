@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo, Fragment } from "react";
-import { downloadClientsReport, loadExcelJS, downloadXlsx } from "./xlsxReport.js"; // Excel по клиентам (как «Отчет Темирлан»); чтение Excel-ведомости
+import { downloadClientsReport, loadExcelJS, downloadXlsx, downloadXlsxBook } from "./xlsxReport.js"; // Excel по клиентам (как «Отчет Темирлан»); чтение Excel-ведомости
 import { debtAt, reconId, clientCheckpoints, checkpointDrift, saveCheckpoints, resyncCheckpoints, recentMonths, monthFirst, nextMonthFirst, monthLast, monthLabel } from "./recon.js"; // сверки долга по месяцам
 import { dayAfter, osvLines, osvTotalCheck, osvByClient, sheetsToText } from "./osv.js"; // оборотно-сальдовая ведомость → сверки
 import { syncState, mergeLoad } from "./sync.js"; // частичное обновление данных раз в минуту
@@ -3366,6 +3366,117 @@ function brigadePickupLoad(d, drivers, orders, ym) {
   return { rate, per, kg, pay: Math.round(kg * rate), watchKg };
 }
 
+// 📗 «Зарплата» → Excel по дням за месяц ym (владелец 02.12.2026): лист на рабочего — развоз/погрузка по дням,
+// начисления, выплаты и доплаты. Считает ТЕМИ ЖЕ функциями, что и экран (brigadeSalary/brigadePickupLoad, ставки за кг),
+// чтобы цифры в файле совпадали с приложением. Возвращает { name, rows, header, bold, noteRows, sum } для downloadXlsxBook.
+const SAL_MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+const salYmLabel = ym => { const [y, m] = String(ym).split("-"); return `${SAL_MONTHS[Number(m) - 1] || m} ${y}`; };
+const SAL_WD = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+const salWd = s => { const [Y, M, D] = String(s).split("-").map(Number); return SAL_WD[new Date(Y, (M || 1) - 1, D || 1).getDay()]; };
+const salDmy = s => String(s || "").split("-").reverse().join(".");
+const SAL_TYPES = { brigadir: "Бригадир", junior: "Младший", kg: "Ставка за кг" };
+function driverDaysSheet(d, { drivers = [], orders = [], expenses = [], notes = [], ym }) {
+  const inM = s => String(s || "").startsWith(ym);
+  const kgO = o => (Number(o.bags) || 0) * (Number(o.bag_kg) || 0);
+  const shipped = orders.filter(o => o.status === "отгружена");
+  const wageBy = {}, extraBy = {};
+  expenses.filter(x => x.driverId === d.id && inM(x.date)).forEach(x => { const m = x.extra ? extraBy : wageBy; m[x.date] = (m[x.date] || 0) + (Number(x.amount) || 0); });
+  const sumOf = m => Object.values(m).reduce((s, v) => s + v, 0);
+  const wageM = sumOf(wageBy), extraM = sumOf(extraBy);
+  const name = String(d.name || "Рабочий").trim();
+  const title = `${name} — зарплата по дням, ${salYmLabel(ym)}`;
+  const dropsOf = list => { const by = {}; list.forEach(o => (by[o.date] = by[o.date] || new Set()).add(dropKey(o))); return by; };
+
+  if (d.salary_type === "brigadir") {
+    const b = brigadeSalary(d, brigadeDailyKg(d, drivers, orders, ym), rateDaysOf(notes, d.city));
+    const sv = brigadePickupLoad(d, drivers, orders, ym);
+    const brigade = new Set([d.id, ...drivers.filter(x => x.foremanId === d.id).map(x => x.id)]);
+    const loadBy = {};
+    shipped.filter(o => inM(o.date) && o.pickup && !o.pickupWatch && brigade.has(o.loaderId)).forEach(o => { loadBy[o.date] = (loadBy[o.date] || 0) + kgO(o); });
+    const drops = dropsOf(shipped.filter(o => inM(o.date) && !o.pickup && brigade.has(o.driverId)));
+    const rowBy = Object.fromEntries(b.rows.map(r => [r.date, r]));
+    const dates = [...new Set([...Object.keys(rowBy), ...Object.keys(loadBy), ...Object.keys(wageBy), ...Object.keys(extraBy)])].sort();
+    let cum = 0;
+    const body = dates.map(dt => {
+      const r = rowBy[dt]; if (r) cum += r.kg;
+      const lk = loadBy[dt] || 0;
+      return [salDmy(dt), salWd(dt), drops[dt] ? drops[dt].size : "", r ? r.kg : "", r ? cum : "", r ? r.payKg : "", r ? r.rate : "", r ? r.pay : "",
+        lk || "", lk ? Math.round(lk * sv.rate * 100) / 100 : "", wageBy[dt] || "", extraBy[dt] || "", r ? salaryDayTag(r).replace(/^ · /, "") : ""];
+    });
+    const earned = b.total + sv.pay, left = Math.max(0, earned - wageM);
+    const dropsTotal = Object.values(drops).reduce((s, x) => s + x.size, 0);
+    const rows = [
+      [title],
+      [`Оклад ${fmt(b.base)} тг включает первые ${fmt(b.incl / 1000)} т развоза бригады за месяц. Сверх — по дням: будни ${fmt(b.rLow)} тг/кг; выходные, праздники и дни больше ${fmt(b.dayThreshold)} кг — ${fmt(b.rHigh)} тг/кг. Погрузка самовывоза — ${fmt(sv.rate)} тг/кг, отдельно.`],
+      [],
+      ["Дата", "День", "Доставок", "Развоз бригады, кг", "С начала месяца, кг", "Сверх оклада, кг", "Ставка дня, тг/кг", "За развоз, тг", "Погрузка самовывоза, кг", "За погрузку, тг", "Выплачено зарплаты, тг", "Доплата, тг", "Пометка"],
+      ...body,
+      ["Итого", "", dropsTotal || "", b.totalKg, "", b.paidKg, "", b.variablePay, sv.kg || "", sv.pay || "", wageM || "", extraM || "", ""],
+      [],
+      ["Оклад", b.base],
+      ["За развоз сверх оклада", b.variablePay],
+      ["За погрузку самовывоза", sv.pay],
+      ["Зарплата за месяц", earned],
+      ["Выплачено", wageM],
+      ["Осталось выплатить", left],
+      ...(extraM ? [["Доплаты (не в зарплате)", extraM]] : []),
+      ...(sv.watchKg ? [["На контроле, кг (без оплаты)", sv.watchKg]] : []),
+    ];
+    const at = label => rows.findIndex(r => r[0] === label);
+    return { name, rows, header: 3, noteRows: true, bold: [at("Зарплата за месяц"), at("Осталось выплатить")],
+      sum: [name, SAL_TYPES.brigadir, b.totalKg + sv.kg, earned, wageM, extraM, left] };
+  }
+
+  // Обычный (ставка за кг) и младший (тоннаж; зарплату платит бригадир)
+  const isJunior = d.salary_type === "junior";
+  const rate = Number(d.rate_per_kg) || 0, lrate = Number(d.load_rate_per_kg) || 0;
+  const mine = shipped.filter(o => (o.driverId === d.id && !o.pickup) || (o.pickup && o.loaderId === d.id && !o.pickupWatch));
+  const earnOf = o => isJunior ? 0 : kgO(o) * (o.pickup ? lrate : rate);
+  // Долг на начало месяца: всё начисленное раньше минус зарплата, выплаченная раньше (как «Осталось выплатить» на экране)
+  const opening = isJunior ? 0 : Math.round(mine.filter(o => String(o.date || "") < ym).reduce((s, o) => s + earnOf(o), 0)
+    - expenses.filter(x => x.driverId === d.id && !x.extra && String(x.date || "") < ym).reduce((s, x) => s + (Number(x.amount) || 0), 0));
+  const day = {};
+  mine.filter(o => inM(o.date)).forEach(o => { const r = day[o.date] = day[o.date] || { deliv: 0, load: 0, earn: 0 }; if (o.pickup) r.load += kgO(o); else r.deliv += kgO(o); r.earn += earnOf(o); });
+  const drops = dropsOf(mine.filter(o => inM(o.date) && !o.pickup));
+  const dates = [...new Set([...Object.keys(day), ...Object.keys(wageBy), ...Object.keys(extraBy)])].sort();
+  let bal = opening, tDeliv = 0, tLoad = 0, tEarn = 0;
+  const body = dates.map(dt => {
+    const r = day[dt] || { deliv: 0, load: 0, earn: 0 };
+    const earn = Math.round(r.earn); bal += earn - (wageBy[dt] || 0); tDeliv += r.deliv; tLoad += r.load; tEarn += earn;
+    return isJunior
+      ? [salDmy(dt), salWd(dt), drops[dt] ? drops[dt].size : "", r.deliv || "", extraBy[dt] || ""]
+      : [salDmy(dt), salWd(dt), drops[dt] ? drops[dt].size : "", r.deliv || "", r.load || "", earn || "", wageBy[dt] || "", extraBy[dt] || "", bal];
+  });
+  const dropsTotal = Object.values(drops).reduce((s, x) => s + x.size, 0);
+  const rows = isJunior ? [
+    [title],
+    ["Младший водитель: зарплату платит бригадир, здесь только тоннаж и доплаты."],
+    [],
+    ["Дата", "День", "Доставок", "Развоз, кг", "Доплата, тг"],
+    ...body,
+    ["Итого", "", dropsTotal || "", tDeliv, extraM || ""],
+  ] : [
+    [title],
+    [`Ставки: развоз ${fmt(rate)} тг/кг, отгрузка (погрузка) ${fmt(lrate)} тг/кг. Долг — сколько осталось выплатить на конец дня.`],
+    [],
+    ["Дата", "День", "Доставок", "Развоз, кг", "Погрузка, кг", "Начислено, тг", "Выплачено зарплаты, тг", "Доплата, тг", "Долг на конец дня, тг"],
+    ["Долг на начало месяца", "", "", "", "", "", "", "", opening],
+    ...body,
+    ["Итого", "", dropsTotal || "", tDeliv, tLoad, tEarn, wageM || "", extraM || "", bal],
+  ];
+  return { name, rows, header: 3, noteRows: true, bold: [],
+    sum: [name, SAL_TYPES[d.salary_type] || SAL_TYPES.kg, tDeliv + tLoad, isJunior ? "" : tEarn, isJunior ? "" : wageM, extraM, isJunior ? "" : Math.max(0, bal)] };
+}
+async function downloadDriverDays(list, ctx, fileName) {
+  const sheets = list.map(d => driverDaysSheet(d, ctx));
+  if (sheets.length > 1) sheets.unshift({ name: "Сводка", header: 1, rows: [
+    [`Зарплата за ${salYmLabel(ctx.ym)} — сводка`],
+    ["Рабочий", "Тип", "Развоз и погрузка, кг", "Начислено за месяц, тг", "Выплачено зарплаты, тг", "Доплаты, тг", "Осталось выплатить, тг"],
+    ...sheets.map(s => s.sum),
+  ] });
+  await downloadXlsxBook(fileName, sheets);
+}
+
 // 🎉 Праздничные дни города: весь развоз бригады за день — по ставке выходного (как сб/вс).
 // Хранится в notes «ratedays_<город>» { dates: [...] }; ставят админы и менеджер своего города.
 function RateDaysEditor({ notes = [], city = DEFAULT_CITY, reload, canEdit = false, multiCity = false }) {
@@ -3445,6 +3556,12 @@ function DriversTab({ drivers: allDrivers, orders, expenses = [], users = [], re
     return orders.filter(o => o.status === "отгружена" && brigade.has(o.driverId) && (o.date || "").startsWith(ym)).reduce((s, o) => s + o.bags * o.bag_kg, 0);
   };
   const brigadirPay = d => brigadeSalary(d, brigadeDailyKg(d, drivers, orders, salMonth), rateDaysOf(notes, d.city)).total;
+  // 📗 Excel по дням за выбранный месяц: один рабочий — его лист; несколько — «Сводка» + лист на каждого
+  const excelDays = async list => {
+    if (!/^\d{4}-\d{2}$/.test(salMonth)) { alert("Выбери месяц."); return; }
+    try { await downloadDriverDays(list, { drivers, orders, expenses, notes, ym: salMonth }, list.length === 1 ? `Зарплата_${String(list[0].name || "").trim()}_${salMonth}` : `Зарплата_по_дням_${salMonth}`); }
+    catch (e) { alert("⚠️ Не получилось сделать Excel: " + (e && e.message ? e.message : e)); }
+  };
   const deleteDriver = async id => {
     const linked = (users || []).filter(u => u.driverId === id);
     if (!confirm(`Удалить рабочего${linked.length ? " и его логин? Он больше не сможет войти и его выкинет из приложения." : "?"}`)) return;
@@ -3501,9 +3618,10 @@ function DriversTab({ drivers: allDrivers, orders, expenses = [], users = [], re
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between"><div><h3 className="font-bold text-gray-800">Зарплата</h3>{multiCity && <div className="text-xs font-semibold text-amber-700 flex items-center gap-1 mt-0.5"><Icon name="building" size={12} />Город: {cityName(notes, activeCity)}</div>}</div>{canEdit && <Btn onClick={openNew}>+ Рабочий</Btn>}</div>
-      <div className="flex items-center gap-2 text-sm">
-        <span className="text-gray-500">Месяц зарплаты бригадира:</span>
+      <div className="flex items-center gap-2 text-sm flex-wrap">
+        <span className="text-gray-500">Месяц:</span>
         <input type="month" value={salMonth} onChange={e => setSalMonth(e.target.value)} className="border border-gray-200 rounded-lg px-2 py-1 text-sm" />
+        {cityDrivers.length > 0 && <Btn size="sm" variant="secondary" onClick={() => excelDays(cityDrivers)}><span className="inline-flex items-center gap-1.5"><Icon name="download" size={14} />Excel по дням</span></Btn>}
       </div>
       <RateDaysEditor notes={notes} city={activeCity} reload={reload} canEdit={canEdit} multiCity={multiCity} />
       {showAdd && (<Modal title={editId ? "Изменить рабочего" : "Новый рабочий"} onClose={() => setShowAdd(false)}>
@@ -3551,6 +3669,13 @@ function DriversTab({ drivers: allDrivers, orders, expenses = [], users = [], re
       {detailDriver && (() => {
         const d = detailDriver;
         const pays = expenses.filter(x => x.driverId === d.id).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+        const excelBlock = (
+          <div className="flex items-center gap-2 flex-wrap bg-emerald-50 border border-emerald-100 rounded-xl px-3 py-2">
+            <span className="text-sm text-emerald-800">Excel по дням за</span>
+            <input type="month" value={salMonth} onChange={e => setSalMonth(e.target.value)} className="border border-emerald-200 rounded-lg px-2 py-1 text-sm bg-white" />
+            <Btn size="sm" onClick={() => excelDays([d])}><span className="inline-flex items-center gap-1.5"><Icon name="download" size={14} />Скачать</span></Btn>
+          </div>
+        );
         const paysBlock = (
           <div>
             <div className="font-semibold text-gray-700 mb-1">Выплаты</div>
@@ -3617,6 +3742,7 @@ function DriversTab({ drivers: allDrivers, orders, expenses = [], users = [], re
                 <span>Выплачено за месяц: <b className="text-emerald-600">{fmt(paidM)} тг</b></span>
                 <span className={left > 0 ? "text-red-600 font-bold" : "text-gray-500"}>Осталось: {fmt(left)} тг</span>
               </div>
+              {excelBlock}
               {paysBlock}
             </div>
           </Modal>);
@@ -3640,6 +3766,7 @@ function DriversTab({ drivers: allDrivers, orders, expenses = [], users = [], re
               )}
             </div>
             {watchKg > 0 && <div className="bg-purple-50 border border-purple-100 rounded-xl px-3 py-2 text-sm text-purple-800 flex items-center gap-1.5"><Icon name="eye" size={14} className="shrink-0" />На контроле (клиент грузил сам): <b>{fmt(watchKg)} кг</b> — без оплаты, для учёта.</div>}
+            {excelBlock}
             {paysBlock}
           </div>
         </Modal>);

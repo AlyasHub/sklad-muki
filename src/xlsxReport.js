@@ -426,15 +426,29 @@ export async function downloadClientsReport(opts, fileName) {
 // header — номер строки заголовков (жирная, с заливкой, закреплена при прокрутке). Первая строка из одной ячейки —
 // название отчёта. Строки «Итого…», «По способам…», «По дням», «По категориям» — жирные. Ширина колонок — по содержимому.
 export async function downloadXlsx(fileName, rows, { header = -1, sheet = "Отчёт", bold = [] } = {}) {
+  await downloadXlsxBook(fileName, [{ name: sheet, rows, header, bold }]);
+}
+// Несколько листов в одном файле: sheets = [{ name, rows, header, bold }]. Имена листов — уникальные, до 31 знака.
+export async function downloadXlsxBook(fileName, sheets) {
   const ExcelJS = await loadExcelJS();
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet(String(sheet).replace(/[\\/?*[\]:]/g, " ").slice(0, 31) || "Отчёт");
+  const used = new Set();
+  (sheets || []).forEach(s => {
+    let base = String(s.name || "Отчёт").replace(/[\\/?*[\]:]/g, " ").trim().slice(0, 31) || "Отчёт", nm = base, k = 2;
+    while (used.has(nm.toLowerCase())) nm = base.slice(0, 27) + " (" + (k++) + ")";
+    used.add(nm.toLowerCase());
+    fillSheet(wb.addWorksheet(nm), s.rows, s);
+  });
+  await saveWorkbook(wb, fileName);
+}
+function fillSheet(ws, rows, { header = -1, bold = [], noteRows = false } = {}) {
   const widths = [];
   (rows || []).forEach((r, i) => {
     const cells = (r || []).map(v => (v === undefined || v === null) ? "" : v);
     const row = ws.addRow(cells);
     const isTitle = i === 0 && cells.length === 1;
-    if (!isTitle) cells.forEach((v, j) => { widths[j] = Math.max(widths[j] || 0, Math.min(60, String(v).length)); });
+    // noteRows: строки из одной ячейки (пояснения) не раздувают ширину первой колонки
+    if (!isTitle && !(noteRows && cells.length === 1)) cells.forEach((v, j) => { widths[j] = Math.max(widths[j] || 0, Math.min(60, String(v).length)); });
     row.eachCell(c => { if (typeof c.value === "number") c.numFmt = Number.isInteger(c.value) ? "#,##0" : "#,##0.00"; });
     if (isTitle) row.font = { bold: true, size: 13 };
     else if (i === header) { row.font = { bold: true }; row.eachCell(c => { c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: FILL.total } }; c.border = { bottom: { style: "thin" } }; }); }
@@ -442,5 +456,4 @@ export async function downloadXlsx(fileName, rows, { header = -1, sheet = "От�
   });
   widths.forEach((w, j) => { ws.getColumn(j + 1).width = Math.max(8, w + 2); });
   if (header >= 0) ws.views = [{ state: "frozen", ySplit: header + 1 }];
-  await saveWorkbook(wb, fileName);
 }
