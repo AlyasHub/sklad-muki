@@ -117,7 +117,7 @@ function PriceHint({ client, pos, onSet }) {
 // «Для накладной»: если цена не как в карточке — сначала спросить, чтобы неверная цена не ушла бухгалтеру
 function copyNakladnaya(g, client) {
   const bad = priceMismatches(g.orders, client);
-  if (bad.length && !confirm(`⚠️ Цена в заявке не совпадает с карточкой клиента:\n${bad.map(x => `${x.o.brand} ${x.o.grade} ${x.o.bag_kg}кг — в заявке ${fmt(x.o.price_per_kg)} тг/кг, в карточке ${fmt(x.list)} тг/кг`).join("\n")}\n\nВсё равно скопировать для накладной? (Исправить — кнопка «Изменить».)`)) return;
+  if (bad.length && !confirm(`⚠️ Цена в заявке не совпадает с карточкой клиента:\n${bad.map(x => `${prodName(x.o)} ${x.o.bag_kg}кг — в заявке ${fmt(x.o.price_per_kg)} тг/кг, в карточке ${fmt(x.list)} тг/кг`).join("\n")}\n\nВсё равно скопировать для накладной? (Исправить — кнопка «Изменить».)`)) return;
   copyToClipboard(nakladnayaText(g, client));
 }
 function nakladnayaText(g, client) {
@@ -128,7 +128,7 @@ function nakladnayaText(g, client) {
   const m = {};
   billable.forEach(o => { const k = `${o.brand}|${o.grade}|${o.bag_kg}|${o.price_per_kg || 0}`; if (!m[k]) m[k] = { brand: o.brand, grade: o.grade, bag_kg: o.bag_kg, price_per_kg: o.price_per_kg, bags: 0 }; m[k].bags += Number(o.bags) || 0; });
   // фасовка (вес мешка) обязательна: 25 кг и 50 кг — разные позиции у бухгалтера (владелец, 19.11.2026)
-  const lines = Object.values(m).map(o => `${fmt(o.bags * o.bag_kg)} кг ${o.grade} ${o.brand}, фасовка ${fmt(o.bag_kg)} кг${o.price_per_kg ? ` — ${fmt(o.price_per_kg)} тг/кг` : ""}`);
+  const lines = Object.values(m).map(o => `${fmt(o.bags * o.bag_kg)} кг ${isBran(o) ? BRAN_GRADE : `${o.grade} ${o.brand}`}, фасовка ${fmt(o.bag_kg)} кг${o.price_per_kg ? ` — ${fmt(o.price_per_kg)} тг/кг` : ""}`);
   return head + ":\n" + lines.join("\n");
 }
 // «Вставить»: текст из буфера телефона сразу в поле разбора заявки (владелец 26.11.2026). Телефон может
@@ -276,9 +276,26 @@ const PRIMARY_NAV = {
 const MILL_TABS = ["stock", "supply", "reports", "expenses", "cashbox", "cities", "access"];
 const NAV_ICON = { today: "home", calendar: "calendar", stock: "box", lab: "flask", revision: "calculator", clients: "building", crm: "target", reactivate: "bell", reports: "chart", debts: "wallet", contracts: "file", invoice: "receipt", orders: "clipboard", supply: "truck", karaganda: "store", kgdm: "folder", drivers: "cash", mysalary: "wallet", expenses: "expense", cashbox: "coin", cities: "globe", access: "settings" };
 const NAV_SHORT = { today: "Сегодня", calendar: "Календарь", stock: "Склад", lab: "Лаборатория", revision: "Ревизия", clients: "Клиенты", crm: "CRM", reactivate: "Напомнить", reports: "Отчёты", debts: "Долги", contracts: "Договоры", invoice: "Накладная", orders: "Заявки", supply: "Поставки", karaganda: "Под клиента", kgdm: "Менеджеры КГД", drivers: "Зарплата", mysalary: "Моя ЗП", expenses: "Расходы", cashbox: "Касса", cities: "Города", access: "Доступ" };
-const BRANDS = ["ДАРАД", "ДАЛА НАН"];
+const BRANDS = ["ДАРАД", "ДАЛА НАН", "ОТРУБИ"];
 const GRADES = ["Высший сорт", "Первый сорт", "Отруби"];
 const WEIGHTS = [2, 5, 10, 20, 25, 50]; // 20 кг — отруби (владелец 23.11.2026: мешки отрубей по 20 кг, не 35; все записи переведены)
+// 🌾 Отруби — отдельный товар рядом с «ДАРАД» и «ДАЛА НАН», а не сорт муки (владелец 04.12.2026). В записи: бренд «ОТРУБИ»,
+// сорт всегда «Отруби» (на нём держатся счёт, разбор заявок, порядок строк), мешок 20 кг. Выбора сорта у отрубей нет.
+// Старые записи «ДАРАД/ДАЛА НАН + Отруби» переведены на «ОТРУБИ»; сервер (data.js) так же правит всё, что приходит.
+const BRAN = "ОТРУБИ", BRAN_GRADE = "Отруби";
+const FLOUR_BRANDS = BRANDS.filter(b => b !== BRAN);
+const FLOUR_GRADES = GRADES.filter(g => g !== BRAN_GRADE);
+const isBran = x => !!x && (x.brand === BRAN || /отруб/i.test(String(x.grade || "")));
+// Название товара на экране: «ДАРАД Высший сорт», у отрубей — просто «Отруби»
+const prodName = (x, sep = " ") => isBran(x) ? BRAN_GRADE : `${x.brand}${sep}${x.grade}`;
+// Для мягкой накладной: «ДАРАД 50 кг Высший сорт», у отрубей — «Отруби 20 кг»
+const softName = x => isBran(x) ? `${BRAN_GRADE} ${x.bag_kg} кг` : `${x.brand} ${x.bag_kg} кг ${x.grade}`;
+// Отруби из разбора ИИ → бренд «ОТРУБИ», сорт «Отруби»
+const fixBran = x => x && isBran(x) ? { ...x, brand: BRAN, grade: BRAN_GRADE } : x;
+// Сменили бренд в форме: на отруби — сорт «Отруби» и мешок 20 кг; обратно на муку — высший сорт и 50 кг
+const withBrand = (p, brand) => brand === BRAN
+  ? { ...p, brand, grade: BRAN_GRADE, bag_kg: 20 }
+  : { ...p, brand, grade: p.grade === BRAN_GRADE ? FLOUR_GRADES[0] : p.grade, bag_kg: isBran(p) && Number(p.bag_kg) === 20 ? 50 : p.bag_kg };
 // 🏙 Мультигород: справочник городов хранится в notes id="cities" (data.items=[{id,name,kind,req}]).
 // kind: "mill" — мельница/источник (Караганда), "warehouse" — склад в городе (Астана и др.).
 // Пока справочник не заполнен — показываем два города по умолчанию, чтобы приложение работало сразу.
@@ -454,7 +471,8 @@ async function parseOrderWithAI(text, clients) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Не удалось разобрать заявку");
-  return JSON.parse(data.raw);
+  const out = JSON.parse(data.raw);
+  return Array.isArray(out) ? out.map(fixBran) : out;
 }
 
 async function parseClientWithAI(text) {
@@ -987,7 +1005,7 @@ function CalendarTab({ orders, drivers, clients, stock = [], notes = [], payment
       const drv = drivers.find(dr => dr.id === g.orders[0].driverId);
       const gKg = g.orders.reduce((s, o) => s + o.bags * o.bag_kg, 0);
       L.push(`• ${g.clientName}${client?.org_name ? ` (${client.org_name})` : ""} — ${st}${drv ? `, водитель: ${drv.name}` : ""} — ${fmt(gKg)} кг`);
-      g.orders.forEach(o => L.push(`    - ${o.brand} ${o.grade} ${o.bag_kg}кг × ${o.bags} = ${fmt(o.bags * o.bag_kg)} кг${showPrices && o.price_per_kg ? ` · ${fmt(o.bags * o.bag_kg * o.price_per_kg)} тг` : ""}`));
+      g.orders.forEach(o => L.push(`    - ${prodName(o)} ${o.bag_kg}кг × ${o.bags} = ${fmt(o.bags * o.bag_kg)} кг${showPrices && o.price_per_kg ? ` · ${fmt(o.bags * o.bag_kg * o.price_per_kg)} тг` : ""}`));
     });
     const byDrv = {};
     dayOrders.forEach(o => { if (!o.driverId) return; const dr = drivers.find(x => x.id === o.driverId); if (!dr) return; byDrv[o.driverId] = byDrv[o.driverId] || { name: dr.name, kg: 0, pay: 0 }; const kg = o.bags * o.bag_kg; byDrv[o.driverId].kg += kg; byDrv[o.driverId].pay += kg * (dr.rate_per_kg || 0); });
@@ -1029,7 +1047,7 @@ function CalendarTab({ orders, drivers, clients, stock = [], notes = [], payment
           <div className="font-bold text-red-700 mb-1">⚠️ Не хватает муки под заявки</div>
           <div className="space-y-1">
             {stockShortages.map((s, i) => (
-              <div key={i} className="text-sm text-red-700">• <b>{s.brand} {s.grade} {s.bag_kg}кг</b> — нужно {s.need} меш., на складе {s.have} → не хватает <b>{s.lack} меш.</b></div>
+              <div key={i} className="text-sm text-red-700">• <b>{prodName(s)} {s.bag_kg}кг</b> — нужно {s.need} меш., на складе {s.have} → не хватает <b>{s.lack} меш.</b></div>
             ))}
           </div>
           <div className="text-xs text-red-600 mt-2">Закажи приход (фуру) или перенеси часть заявок на другой день.</div>
@@ -1154,7 +1172,7 @@ function CalendarTab({ orders, drivers, clients, stock = [], notes = [], payment
                   <div className="mt-1 space-y-1">
                     {mergedPositions(g.orders).map((m, mi) => (
                       <div key={mi} className="text-gray-600 flex items-center gap-2 flex-wrap">
-                        <span>• {m.brand} {m.grade}</span>
+                        <span>• {prodName(m)}</span>
                         <span className="bg-amber-100 text-amber-900 font-semibold px-2 py-0.5 rounded-md whitespace-nowrap inline-flex items-center gap-1"><Icon name="box" size={13} />{m.bags} меш. × {m.bag_kg} кг</span>
                         <span>= <b>{fmt(m.bags * m.bag_kg)} кг</b></span>
                         {m.trial ? <span className="text-orange-600 font-medium">на пробу</span> : (showPrices && m.tg ? <span className="text-gray-400">· {fmt(m.tg)} тг</span> : null)}
@@ -1282,7 +1300,7 @@ function CalendarTab({ orders, drivers, clients, stock = [], notes = [], payment
                     <div className="mt-1 space-y-1">
                       {mergedPositions(g.orders).map((m, mi) => (
                         <div key={mi} className="text-gray-600 flex items-center gap-2 flex-wrap">
-                          <span>• {m.brand} {m.grade}</span>
+                          <span>• {prodName(m)}</span>
                           <span className="bg-amber-100 text-amber-900 font-semibold px-2 py-0.5 rounded-md whitespace-nowrap inline-flex items-center gap-1"><Icon name="box" size={13} />{m.bags} меш. × {m.bag_kg} кг</span>
                           <span>= <b>{fmt(m.bags * m.bag_kg)} кг</b></span>
                           {showPrices && m.tg ? <span className="text-gray-400">· {fmt(m.tg)} тг</span> : null}
@@ -1420,7 +1438,7 @@ function CalendarTab({ orders, drivers, clients, stock = [], notes = [], payment
                       <span className="font-medium">{date.split("-").reverse().join(".")}</span>
                       <span className="text-gray-500">{fmt(kg)} кг · {fmt(sum)} тг</span>
                     </div>
-                    {list.map(o => <div key={o.id} className="text-gray-500 text-xs mt-0.5">• {o.brand} {o.grade} {o.bag_kg}кг × {o.bags} — {o.status}{o.paid ? " · оплачено" : ""}</div>)}
+                    {list.map(o => <div key={o.id} className="text-gray-500 text-xs mt-0.5">• {prodName(o)} {o.bag_kg}кг × {o.bags} — {o.status}{o.paid ? " · оплачено" : ""}</div>)}
                   </div>
                 );
               })}
@@ -1563,7 +1581,7 @@ function OrdersTab({ clients, drivers, orders, reload, openSignal = 0 }) {
             <div key={i} className="bg-gray-50 rounded-xl p-4 mb-3 text-sm space-y-1">
               <div className="flex items-center gap-2"><span className="font-semibold">{p.clientFound}</span>{!p.clientId && <Badge color="red">Не в базе</Badge>}{p.trial && <Badge color="yellow">на пробу</Badge>}</div>
               {p.clientId && <PointSel client={clients.find(x => x.id === p.clientId)} value={p.pointId} onChange={v => setAiResult(prev => prev.map((it, idx) => idx === i ? { ...it, pointId: v } : it))} />}
-              <div className="text-gray-600">{p.brand} · {p.grade} · {p.bag_kg}кг × {p.bags} = {fmt(p.bags * p.bag_kg)} кг</div>
+              <div className="text-gray-600">{prodName(p, " · ")} · {p.bag_kg}кг × {p.bags} = {fmt(p.bags * p.bag_kg)} кг</div>
               <div className="text-gray-600">Дата: {p.date} · {p.trial ? <span className="text-orange-600 font-medium">бесплатно (на пробу)</span> : <>Цена: {p.price_per_kg ? fmt(p.price_per_kg) + " тг/кг" : <span className="text-red-500">не найдена</span>}</>}</div>
             </div>
           ))}
@@ -1593,8 +1611,8 @@ function OrdersTab({ clients, drivers, orders, reload, openSignal = 0 }) {
               ? <div className="col-span-2"><Inp label="Кому (название компании)" value={form.sampleName} onChange={e => setForm({ ...form, sampleName: e.target.value })} placeholder="Кафе Достык" /></div>
               : <div className="col-span-2"><Sel label="Клиент" value={form.clientId} onChange={e => setForm({ ...form, clientId: e.target.value, pointId: "" })} options={[{ value: "", label: "— выбери клиента —" }, ...clientOptions(clients)]} /></div>}
             {!form.isSample && (clients.find(c => c.id === form.clientId)?.points || []).length > 0 && <div className="col-span-2"><PointSel client={clients.find(c => c.id === form.clientId)} value={form.pointId} onChange={v => setForm(f => ({ ...f, pointId: v }))} /></div>}
-            <Sel label="Бренд" value={form.brand} onChange={e => setForm({ ...form, brand: e.target.value })} options={BRANDS} />
-            <Sel label="Сорт" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })} options={GRADES} />
+            <Sel label="Бренд" value={form.brand} onChange={e => setForm(withBrand(form, e.target.value))} options={BRANDS} />
+            {!isBran(form) && <Sel label="Сорт" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })} options={FLOUR_GRADES} />}
             <Sel label="Фасовка" value={form.bag_kg} onChange={e => setForm({ ...form, bag_kg: e.target.value })} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
             <Inp label="Мешков" type="number" value={form.bags} onChange={e => setForm({ ...form, bags: e.target.value })} />
             {!form.isSample && !form.trial && <Inp label="Цена тг/кг" type="number" placeholder="авто из базы" value={form.price_per_kg || ""} onChange={e => setForm({ ...form, price_per_kg: e.target.value })} />}
@@ -1630,7 +1648,7 @@ function OrdersTab({ clients, drivers, orders, reload, openSignal = 0 }) {
                   <div>
                     <div className="flex items-center gap-2 flex-wrap"><span className="font-bold text-gray-900">{g.clientName || "Клиент"}</span><Badge color={sc[gStatus] || "gray"}>{gStatus}</Badge>{g.isSample && <Badge color="yellow">Проба</Badge>}{g.isTrial && <Badge color="yellow">на пробу</Badge>}</div>
                     <div className="text-sm text-gray-500 mt-1 space-y-0.5">
-                      {g.orders.map(o => <div key={o.id} className="flex items-center gap-2 flex-wrap"><span>• {o.brand} · {o.grade}</span><span className="bg-amber-100 text-amber-900 font-semibold px-2 py-0.5 rounded-md whitespace-nowrap inline-flex items-center gap-1"><Icon name="box" size={13} />{o.bags} меш. × {o.bag_kg} кг</span><span>= <b>{fmt(o.bags * o.bag_kg)} кг</b>{o.trial ? " · на пробу" : (o.price_per_kg ? ` · ${fmt(o.bags * o.bag_kg * o.price_per_kg)} тг` : "")}</span></div>)}
+                      {g.orders.map(o => <div key={o.id} className="flex items-center gap-2 flex-wrap"><span>• {prodName(o, " · ")}</span><span className="bg-amber-100 text-amber-900 font-semibold px-2 py-0.5 rounded-md whitespace-nowrap inline-flex items-center gap-1"><Icon name="box" size={13} />{o.bags} меш. × {o.bag_kg} кг</span><span>= <b>{fmt(o.bags * o.bag_kg)} кг</b>{o.trial ? " · на пробу" : (o.price_per_kg ? ` · ${fmt(o.bags * o.bag_kg * o.price_per_kg)} тг` : "")}</span></div>)}
                     </div>
                     {g.orders.length > 1 && <div className="text-sm text-gray-500 mt-1">Итого: <b>{fmt(gKg)} кг</b>{gSum ? ` · ${fmt(gSum)} тг` : ""}</div>}
                     <div className="text-xs text-gray-400 mt-1 flex items-center gap-1"><Icon name="calendar" size={12} />{g.orders[0].date}{driver ? ` · ${driver.name}` : ""}{g.orders[0].created_by_name ? ` · ${g.orders[0].created_by_name}` : ""}</div>
@@ -1796,7 +1814,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
     const orderId = typeof id === "string" && id.startsWith("mv_") ? id.slice(3) : "";
     const o = orderId && orders.find(x => x.id === orderId);
     if (o) {
-      if (!confirm(`Это списание по отгрузке клиента «${o.clientName || "?"}» за ${String(o.date || "").split("-").reverse().join(".")} (${o.brand} ${o.grade} ${o.bag_kg}кг × ${o.bags}).\n\nЕсли удалить только движение склада, отгрузка и ДОЛГ клиента останутся.\n\nОК — удалить саму отгрузку: уйдут и списание со склада, и долг.\nОтмена — ничего не удалять. (Поправить отгрузку можно в «Клиенты» → клиент → «История».)`)) return;
+      if (!confirm(`Это списание по отгрузке клиента «${o.clientName || "?"}» за ${String(o.date || "").split("-").reverse().join(".")} (${prodName(o)} ${o.bag_kg}кг × ${o.bags}).\n\nЕсли удалить только движение склада, отгрузка и ДОЛГ клиента останутся.\n\nОК — удалить саму отгрузку: уйдут и списание со склада, и долг.\nОтмена — ничего не удалять. (Поправить отгрузку можно в «Клиенты» → клиент → «История».)`)) return;
       try { await dbDelete("orders", orderId); await reload("orders"); await reload("stock"); } catch (e) { alert("⚠️ Не удалилось: " + (e && e.message ? e.message : e)); }
       return;
     }
@@ -1941,7 +1959,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
                       <div className="flex items-center justify-between mb-1"><span className="font-semibold text-gray-800">{date.split("-").reverse().join(".")}</span><span className="text-sm font-bold text-sky-600">→ {fmt(dayKg)} кг</span></div>
                       {list.map(s => (
                         <div key={s.id} className="flex items-center justify-between text-sm py-0.5">
-                          <span className="text-gray-600 min-w-0 truncate">→ <b className="text-gray-800">{dname(dkey(s))}</b> · {s.brand} {s.grade} {s.bag_kg}кг{s.transport === "вагон" ? " · вагон" : ""}</span>
+                          <span className="text-gray-600 min-w-0 truncate">→ <b className="text-gray-800">{dname(dkey(s))}</b> · {prodName(s)} {s.bag_kg}кг{s.transport === "вагон" ? " · вагон" : ""}</span>
                           <span className="text-sky-600 font-medium whitespace-nowrap ml-2">{fmt(-s.weight_kg)} кг</span>
                         </div>
                       ))}
@@ -1957,7 +1975,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
         <div className="bg-red-100 border border-red-300 rounded-2xl p-4">
           <div className="font-bold text-red-700 mb-1">⛔ Остаток ушёл в минус — приход не внесён</div>
           <div className="space-y-1">
-            {negatives.map((b, i) => <div key={i} className="text-sm text-red-700">• <b>{b.brand} {b.grade} {b.bag_kg}кг</b>: {fmt(b.kg)} кг ({fmt(b.bags)} меш.)</div>)}
+            {negatives.map((b, i) => <div key={i} className="text-sm text-red-700">• <b>{prodName(b)} {b.bag_kg}кг</b>: {fmt(b.kg)} кг ({fmt(b.bags)} меш.)</div>)}
           </div>
           <div className="text-xs text-red-600 mt-2">Минус значит: отгрузки по этой позиции записаны, а приход — нет. Внеси приход («+ Операция» → Приход) или прими фуру в «Поставках» — остаток выправится.</div>
         </div>
@@ -1967,7 +1985,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
           <div className="font-bold text-red-700 mb-1">⚠️ Не хватает муки под заявки</div>
           <div className="space-y-1">
             {shortages.map((s, i) => (
-              <div key={i} className="text-sm text-red-700">• <b>{s.brand} {s.grade} {s.bag_kg}кг</b> — нужно {s.need} меш., в наличии {s.have} → не хватает <b>{s.lack} меш.</b></div>
+              <div key={i} className="text-sm text-red-700">• <b>{prodName(s)} {s.bag_kg}кг</b> — нужно {s.need} меш., в наличии {s.have} → не хватает <b>{s.lack} меш.</b></div>
             ))}
           </div>
           <div className="text-xs text-red-600 mt-2">Закажи приход (фуру) или перенеси часть заявок на другой день.</div>
@@ -1981,8 +1999,8 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
           </div>
           <div className="grid grid-cols-2 gap-3">
             <Inp label="Дата" type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} />
-            <Sel label="Бренд" value={form.brand} onChange={e => setForm({ ...form, brand: e.target.value })} options={BRANDS} />
-            <Sel label="Сорт" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })} options={GRADES} />
+            <Sel label="Бренд" value={form.brand} onChange={e => setForm(withBrand(form, e.target.value))} options={BRANDS} />
+            {!isBran(form) && <Sel label="Сорт" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })} options={FLOUR_GRADES} />}
             <Sel label="Фасовка" value={form.bag_kg} onChange={e => setForm({ ...form, bag_kg: e.target.value })} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
             <Inp label="Мешков" type="number" value={form.bags} onChange={e => setForm({ ...form, bags: e.target.value })} />
             {form.op === "in"
@@ -1998,7 +2016,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
                   <div className="text-xs font-semibold text-gray-400">В приходе ({stagedIn.length + (Number(form.bags) > 0 ? 1 : 0)} поз.):</div>
                   {stagedIn.map((p, i) => (
                     <div key={i} className="flex items-center justify-between bg-emerald-50 rounded-lg px-3 py-2 text-sm">
-                      <span className="min-w-0 truncate">{p.brand} · {p.grade} · {p.bag_kg}кг</span>
+                      <span className="min-w-0 truncate">{prodName(p, " · ")} · {p.bag_kg}кг</span>
                       <span className="flex items-center gap-2 flex-shrink-0"><b>{fmt(Number(p.bags))} меш.</b><button onClick={() => setStagedIn(l => l.filter((_, j) => j !== i))} className="text-red-400 hover:text-red-600">✕</button></span>
                     </div>
                   ))}
@@ -2036,10 +2054,10 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
                   const gKg = rows.reduce((s, b) => s + b.kg, 0);
                   return (
                     <div key={grade} className="mt-2">
-                      <div className="flex items-center justify-between text-sm font-bold text-amber-800">
+                      {brand !== BRAN && <div className="flex items-center justify-between text-sm font-bold text-amber-800">
                         <span>{grade === "Высший сорт" ? "⭐" : "🌾"} {grade}</span>
                         <span className="font-semibold text-gray-500">{fmt(gKg)} кг</span>
-                      </div>
+                      </div>}
                       <div className="grid grid-cols-[3.2rem_1fr_1fr_1.6fr] gap-x-2 text-[11px] text-gray-400 mt-1 px-1">
                         <span>фасовка</span><span className="text-right">мешков</span><span className="text-right">кг</span><span className="text-right">в заявках</span>
                       </div>
@@ -2080,7 +2098,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
               <div className="text-xs text-gray-600 mb-2">Эти движения остались от заявок и фур, которые удалили <b>до</b> исправления. Их безопасно убрать — родителей уже нет.</div>
               {dupReport.orphanStock.map((s, i) => (
                 <div key={"s" + i} className="flex items-center justify-between gap-2 text-xs bg-white rounded-lg px-2 py-1.5 mb-1">
-                  <span className="text-gray-600 min-w-0 truncate">{(s.date || "").split("-").reverse().join(".")} · {s.brand} {s.grade} {s.bag_kg}кг · {s.note || (s.weight_kg > 0 ? "приход" : "расход")}</span>
+                  <span className="text-gray-600 min-w-0 truncate">{(s.date || "").split("-").reverse().join(".")} · {prodName(s)} {s.bag_kg}кг · {s.note || (s.weight_kg > 0 ? "приход" : "расход")}</span>
                   <span className="flex items-center gap-2 whitespace-nowrap"><b className={s.weight_kg > 0 ? "text-emerald-600" : "text-red-600"}>{s.weight_kg > 0 ? "+" : ""}{fmt(s.weight_kg)} кг</b>{canEdit && <button onClick={() => deleteMovement(s.id)} className="text-red-400 hover:text-red-600 font-bold">✕</button>}</span>
                 </div>
               ))}
@@ -2101,7 +2119,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
             g.rows.forEach(r => { const k = `${r.date}|${r.weight_kg}`; cnt[k] = (cnt[k] || 0) + 1; });
             return (
               <div key={gi} className={`border rounded-xl p-3 mb-3 ${g.diff > 0 ? "border-red-300 bg-red-50" : "border-amber-300 bg-amber-50"}`}>
-                <div className="font-bold text-gray-900 text-sm">{g.clientName} · {g.brand} {g.grade} {g.bag_kg}кг</div>
+                <div className="font-bold text-gray-900 text-sm">{g.clientName} · {prodName(g)} {g.bag_kg}кг</div>
                 <div className={`text-sm mt-0.5 ${g.diff > 0 ? "text-red-700" : "text-amber-700"}`}>
                   Отгружено по заявкам: <b>{fmt(g.shipKg)} кг</b> ({g.shipCnt} поз.) · списано со склада: <b>{fmt(g.shipKg + g.diff)} кг</b> ({g.rows.filter(r => r.weight_kg < 0).length} строк)
                   → {g.diff > 0 ? `лишние списания ${fmt(g.diff)} кг` : `недосписано ${fmt(-g.diff)} кг`}
@@ -2129,7 +2147,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
               <div className="text-xs text-gray-500 mb-2">Одинаковые приходы одной датой (позиция, вес и примечание совпадают). Если приход на самом деле был один — удали лишний, остаток пересчитается.</div>
               {dupReport.inDups.map((g2, gi) => (
                 <div key={gi} className="border border-red-300 bg-red-50 rounded-xl p-3 mb-3">
-                  <div className="font-bold text-gray-900 text-sm">{g2[0].brand} {g2[0].grade} {g2[0].bag_kg}кг · {(g2[0].date || "").split("-").reverse().join(".")}</div>
+                  <div className="font-bold text-gray-900 text-sm">{prodName(g2[0])} {g2[0].bag_kg}кг · {(g2[0].date || "").split("-").reverse().join(".")}</div>
                   <div className="text-sm text-red-700 mt-0.5">{g2.length} одинаковых прихода по <b>+{fmt(g2[0].weight_kg)} кг</b>{g2[0].note ? ` · «${g2[0].note}»` : ""}</div>
                   <div className="mt-2 space-y-1">
                     {g2.map((r, ri) => (
@@ -2163,7 +2181,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
         const shippedByOrders = orders.filter(o => o.status === "отгружена" && !o.fromKaraganda && o.brand === audit.brand && o.grade === audit.grade && String(o.bag_kg) === String(audit.bag_kg)).reduce((a, o) => a + o.bags * o.bag_kg, 0);
         const outGap = outByOrders - shippedByOrders; // >0 — списано больше, чем есть заявок (лишний расход); <0 — недосписано
         return (
-          <Modal title={`🔍 Сверка: ${audit.brand} ${audit.grade} ${audit.bag_kg}кг`} onClose={() => setAudit(null)}>
+          <Modal title={`🔍 Сверка: ${prodName(audit)} ${audit.bag_kg}кг`} onClose={() => setAudit(null)}>
             <div className="bg-gray-50 rounded-xl p-3 mb-3 text-sm space-y-1">
               <div className="flex justify-between"><span className="text-gray-500">▲ Приходов всего</span><b className="text-emerald-600">+{fmt(totalIn)} кг</b></div>
               <div className="flex justify-between"><span className="text-gray-500">▼ Расход по заявкам</span><b className="text-red-600">−{fmt(outByOrders)} кг</b></div>
@@ -2283,7 +2301,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
                             <div key={s.id} className="flex items-center justify-between bg-white border border-gray-100 rounded-xl px-3 py-2 text-sm">
                               <div className="min-w-0">
                                 <span className={`${color} font-medium whitespace-nowrap`}>{label}</span>
-                                <span className="text-gray-600 ml-2">{s.brand} {s.grade} {s.bag_kg}кг</span>
+                                <span className="text-gray-600 ml-2">{prodName(s)} {s.bag_kg}кг</span>
                                 {s.note && <span className="text-gray-400 ml-2 text-xs">· {s.note}</span>}
                               </div>
                               <div className="flex items-center gap-2 flex-shrink-0">
@@ -2369,7 +2387,7 @@ function LabTab({ lab = [], reload, canEdit = true, activeCity = DEFAULT_CITY, m
   const cityLab = (multiCity && curCity !== "all") ? lab.filter(x => (x.city || DEFAULT_CITY) === curCity) : lab; // город выбран — его анализы; «Все города» — все
   const rows = [...cityLab].sort((a, b) => (b.prod_date || "").localeCompare(a.prod_date || "") || String(b.id).localeCompare(String(a.id)));
   const ql = q.trim().toLowerCase();
-  const shown = ql ? rows.filter(r => `${r.brand} ${r.grade} ${r.extra} ${r.prod_date}`.toLowerCase().includes(ql)) : rows;
+  const shown = ql ? rows.filter(r => `${prodName(r)} ${r.extra} ${r.prod_date}`.toLowerCase().includes(ql)) : rows;
 
   return (
     <div className="space-y-4">
@@ -2446,8 +2464,8 @@ function LabTab({ lab = [], reload, canEdit = true, activeCity = DEFAULT_CITY, m
               )}
             </div>
           )}
-          <datalist id="lab-brands">{BRANDS.map(b => <option key={b} value={b} />)}</datalist>
-          <datalist id="lab-grades">{GRADES.map(g => <option key={g} value={g} />)}</datalist>
+          <datalist id="lab-brands">{FLOUR_BRANDS.map(b => <option key={b} value={b} />)}</datalist>
+          <datalist id="lab-grades">{FLOUR_GRADES.map(g => <option key={g} value={g} />)}</datalist>
           <div className="grid grid-cols-2 gap-3">
             <Inp label="Дата производства" type="date" value={form.prod_date} onChange={e => set("prod_date", e.target.value)} />
             <Inp label="Марка" list="lab-brands" value={form.brand} onChange={e => set("brand", e.target.value)} placeholder="ДАРАД" />
@@ -2558,8 +2576,8 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
 
       <div className="bg-white border border-gray-100 rounded-2xl shadow-sm p-4 space-y-3">
         <div className="grid grid-cols-2 gap-3">
-          <Sel label="Марка" value={form.brand} onChange={e => setForm({ ...form, brand: e.target.value })} options={BRANDS} />
-          <Sel label="Сорт" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })} options={GRADES} />
+          <Sel label="Марка" value={form.brand} onChange={e => setForm(withBrand(form, e.target.value))} options={BRANDS} />
+          {!isBran(form) && <Sel label="Сорт" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })} options={FLOUR_GRADES} />}
           <Sel label="Фасовка" value={form.bag_kg} onChange={e => setForm({ ...form, bag_kg: Number(e.target.value) })} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
           <Inp label="Мешков (реально)" type="number" inputMode="numeric" value={form.bags} onChange={e => setForm({ ...form, bags: e.target.value })} placeholder="напр. 40" />
         </div>
@@ -2599,7 +2617,7 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
             {rows.map(r => (
               <div key={r.k} className="grid grid-cols-[1fr_3rem_3.4rem_5.4rem_1.4rem] gap-x-2 items-center px-3 py-2 border-b border-gray-50 last:border-0 text-sm">
                 <span className="min-w-0 cursor-pointer" onClick={() => editPos(r.k)} title="Нажми, чтобы поправить число">
-                  <span className="font-semibold text-gray-900">{r.brand}</span> <span className="text-gray-600">{r.grade} {r.bag_kg}кг</span>
+                  {isBran(r) ? <><span className="font-semibold text-gray-900">{BRAN_GRADE}</span> <span className="text-gray-600">{r.bag_kg}кг</span></> : <><span className="font-semibold text-gray-900">{r.brand}</span> <span className="text-gray-600">{r.grade} {r.bag_kg}кг</span></>}
                 </span>
                 <span className="text-right text-gray-500">{r.app}</span>
                 <span className="text-right font-semibold text-gray-900">{r.actual}</span>
@@ -3009,7 +3027,7 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
             </div>
             <div className="grid grid-cols-2 gap-3">
               <Sel label="Фасовка по умолчанию" value={form.default_bag_kg} onChange={e => setForm({ ...form, default_bag_kg: Number(e.target.value) })} options={[{ value: "", label: "— не указана —" }, ...WEIGHTS.map(w => ({ value: w, label: w + " кг" }))]} />
-              <Sel label="Бренд по умолчанию" value={form.default_brand} onChange={e => setForm({ ...form, default_brand: e.target.value })} options={[{ value: "", label: "— не указан —" }, ...BRANDS.map(b => ({ value: b, label: b }))]} />
+              <Sel label="Бренд по умолчанию" value={form.default_brand} onChange={e => setForm({ ...form, default_brand: e.target.value })} options={[{ value: "", label: "— не указан —" }, ...FLOUR_BRANDS.map(b => ({ value: b, label: b }))]} />
             </div>
             <div>
               <label className="text-sm font-medium text-gray-700">Время доставки (с — до)</label>
@@ -3059,13 +3077,13 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
             <div>
               <p className="text-sm font-medium text-gray-700 mb-2">Цены по сортам и фасовкам</p>
               <div className="grid grid-cols-2 gap-2 mb-2">
-                <Sel value={pf.brand} onChange={e => setPf({ ...pf, brand: e.target.value })} options={BRANDS} />
-                <Sel value={pf.grade} onChange={e => setPf({ ...pf, grade: e.target.value })} options={GRADES} />
+                <Sel value={pf.brand} onChange={e => setPf(withBrand(pf, e.target.value))} options={BRANDS} />
+                {!isBran(pf) && <Sel value={pf.grade} onChange={e => setPf({ ...pf, grade: e.target.value })} options={FLOUR_GRADES} />}
                 <Sel value={pf.bag_kg} onChange={e => setPf({ ...pf, bag_kg: e.target.value })} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
                 <Inp type="number" placeholder="тг/кг" value={pf.price_per_kg} onChange={e => setPf({ ...pf, price_per_kg: e.target.value })} />
               </div>
               <Btn size="sm" variant="secondary" onClick={addPrice}>+ Добавить цену</Btn>
-              {form.prices.length > 0 && <div className="mt-2 space-y-1">{form.prices.map((p, i) => <div key={i} className="flex items-center justify-between bg-gray-50 rounded-lg px-3 py-2 text-sm"><span>{p.brand} · {p.grade} · {p.bag_kg}кг</span><span className="font-medium">{fmt(p.price_per_kg)} тг/кг</span><button className="text-red-400 hover:text-red-600" onClick={() => setForm({ ...form, prices: form.prices.filter((_, j) => j !== i) })}>✕</button></div>)}</div>}
+              {form.prices.length > 0 && <div className="mt-2 space-y-1">{form.prices.map((p, i) => <div key={i} className="flex items-center justify-between bg-gray-50 rounded-lg px-3 py-2 text-sm"><span>{prodName(p, " · ")} · {p.bag_kg}кг</span><span className="font-medium">{fmt(p.price_per_kg)} тг/кг</span><button className="text-red-400 hover:text-red-600" onClick={() => setForm({ ...form, prices: form.prices.filter((_, j) => j !== i) })}>✕</button></div>)}</div>}
             </div>
           </div>
           <div className="flex gap-2 mt-4">
@@ -3096,7 +3114,7 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
                   {c.contact && <div className="text-sm text-gray-500 flex items-center gap-1.5"><Icon name="phone" size={13} />{c.contact}</div>}
                   <div className="text-xs text-gray-500 mt-1 flex items-center gap-1.5"><Icon name="calendar" size={12} />{last ? `последний заказ ${last.split("-").reverse().join(".")}${days > 0 ? ` (${days} дн. назад)` : " (сегодня)"}` : "ещё не заказывал"}</div>
                   {(c.default_bag_kg || c.default_brand) && <div className="text-xs text-amber-700 bg-amber-50 rounded-lg px-2 py-1 mt-1 inline-flex items-center gap-1"><Icon name="box" size={12} />{c.default_brand || "—"} · {c.default_bag_kg ? c.default_bag_kg + " кг мешки" : "фасовка не указана"}</div>}
-                  {(c.prices || []).length > 0 && <div className="flex flex-wrap gap-1 mt-2">{c.prices.map((p, i) => <span key={i} className="bg-amber-50 text-amber-800 text-xs px-2 py-0.5 rounded-full">{p.brand} {p.grade} {p.bag_kg}кг — {fmt(p.price_per_kg)}тг</span>)}</div>}
+                  {(c.prices || []).length > 0 && <div className="flex flex-wrap gap-1 mt-2">{c.prices.map((p, i) => <span key={i} className="bg-amber-50 text-amber-800 text-xs px-2 py-0.5 rounded-full">{prodName(p)} {p.bag_kg}кг — {fmt(p.price_per_kg)}тг</span>)}</div>}
                 </div>
                 {canEdit && (!isRep || repMine(c)) && <div className="flex gap-1"><Btn size="sm" variant="secondary" onClick={() => openEdit(c)}><Icon name="pencil" size={15} /></Btn><Btn size="sm" variant="danger" onClick={() => deleteClient(c.id)}><Icon name="trash" size={15} /></Btn></div>}
               </div>
@@ -3269,7 +3287,7 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
                       <span className="font-medium">{date.split("-").reverse().join(".")}{pt ? <span className="text-xs font-normal text-gray-500"> · {pt.label || pt.address}</span> : null}</span>
                       <span className="text-gray-500">{fmt(kg)} кг · {fmt(sum)} тг</span>
                     </div>
-                    {list.map(o => <div key={o.id} className="text-gray-500 text-xs mt-0.5">• {o.brand} {o.grade} {o.bag_kg}кг × {o.bags}{o.price_per_kg ? ` · ${fmt(o.price_per_kg)} тг/кг` : ""} — {o.status}</div>)}
+                    {list.map(o => <div key={o.id} className="text-gray-500 text-xs mt-0.5">• {prodName(o)} {o.bag_kg}кг × {o.bags}{o.price_per_kg ? ` · ${fmt(o.price_per_kg)} тг/кг` : ""} — {o.status}</div>)}
                     {canShip && (
                       <div className="flex gap-2 mt-2">
                         <Btn size="sm" variant="secondary" onClick={() => setEditShip({ key: gKey, clientName: historyClient.name, orders: list })}><Icon name="pencil" size={14} />Изменить</Btn>
@@ -3845,10 +3863,10 @@ function RepAnalytics({ delivered = [], allMine = [], payments = [] }) {
   const cliN = new Set(delivered.map(o => o.clientId || "nm:" + (o.clientName || "")).filter(Boolean)).size;
   let debt = 0; allMine.filter(o => o.status === "отгружена" && !o.paid).forEach(o => { debt += o.bags * o.bag_kg * (o.price_per_kg || 0); });
   (payments || []).forEach(p => { debt -= (p.amount || 0); }); debt = Math.max(0, Math.round(debt));
-  const prod = {}; delivered.forEach(o => { const k = `${o.brand} · ${o.grade} · ${o.bag_kg} кг`; const a = prod[k] = prod[k] || { k, kg: 0, rev: 0 }; a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); });
+  const prod = {}; delivered.forEach(o => { const k = `${prodName(o, " · ")} · ${o.bag_kg} кг`; const a = prod[k] = prod[k] || { k, kg: 0, rev: 0 }; a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); });
   const topProd = Object.values(prod).sort((a, b) => b.kg - a.kg);
   const maxProd = topProd.length ? topProd[0].kg : 1;
-  const cli = {}; delivered.forEach(o => { const key = o.clientId || "nm:" + (o.clientName || ""); const a = cli[key] = cli[key] || { key, name: o.clientName || "?", kg: 0, rev: 0, prod: {} }; a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); const pk = `${o.brand} ${o.grade} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + o.bags * o.bag_kg; });
+  const cli = {}; delivered.forEach(o => { const key = o.clientId || "nm:" + (o.clientName || ""); const a = cli[key] = cli[key] || { key, name: o.clientName || "?", kg: 0, rev: 0, prod: {} }; a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); const pk = `${prodName(o)} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + o.bags * o.bag_kg; });
   const topCli = Object.values(cli).sort((a, b) => b.kg - a.kg);
   const maxCli = topCli.length ? topCli[0].kg : 1;
   if (!delivered.length) return <div className="bg-white border border-gray-100 rounded-2xl p-4 text-sm text-gray-400">За этот период отгрузок нет.</div>;
@@ -4011,7 +4029,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const cityAgg = {};
   const cEnsure = id => (cityAgg[id] = cityAgg[id] || { kg: 0, rev: 0, ordSet: new Set(), debt: 0, exp: 0, deliv: 0, prod: {} });
   cities.forEach(c => cEnsure(c.id));
-  (ordersProp || []).filter(filterFn).filter(o => o.status === "отгружена").forEach(o => { const a = cEnsure(orderCity(o, clients)); const kg = o.bags * o.bag_kg; a.kg += kg; a.rev += kg * (o.price_per_kg || 0); a.ordSet.add((o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date); const pk = `${o.brand} ${o.grade} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + kg; });
+  (ordersProp || []).filter(filterFn).filter(o => o.status === "отгружена").forEach(o => { const a = cEnsure(orderCity(o, clients)); const kg = o.bags * o.bag_kg; a.kg += kg; a.rev += kg * (o.price_per_kg || 0); a.ordSet.add((o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date); const pk = `${prodName(o)} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + kg; });
   (ordersProp || []).filter(o => o.status === "отгружена" && !o.paid).forEach(o => { const sum = o.bags * o.bag_kg * (o.price_per_kg || 0); if (sum > 0) cEnsure(orderCity(o, clients)).debt += sum; });
   (paymentsProp || []).forEach(p => { const cl = clients.find(c => c.id === p.clientId); cEnsure(cl ? clientCity(cl) : DEFAULT_CITY).debt -= (p.amount || 0); });
   (expensesProp || []).filter(x => x.fromCashbox).filter(filterFn).forEach(x => { const a = cEnsure(x.city || DEFAULT_CITY); a.exp += (x.amount || 0); if (/фура|поставк|перемещ|доставк/i.test(x.category || "")) a.deliv += (x.amount || 0); });
@@ -4030,7 +4048,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const trialKg = trialDel.reduce((s, o) => s + o.bags * o.bag_kg, 0);
   const trialCost = Math.round(trialDel.reduce((s, o) => s + o.bags * o.bag_kg * (costPerKg[`${o.brand}|${o.grade}|${o.bag_kg}`] || 0), 0));
   const trialByProduct = {};
-  trialDel.forEach(o => { const p = `${o.brand} ${o.grade}`; trialByProduct[p] = (trialByProduct[p] || 0) + o.bags * o.bag_kg; });
+  trialDel.forEach(o => { const p = `${prodName(o)}`; trialByProduct[p] = (trialByProduct[p] || 0) + o.bags * o.bag_kg; });
   if (trialCost > 0) expByCat["На пробу"] = (expByCat["На пробу"] || 0) + trialCost;
   // Общие расходы = ручные расходы + оценка стоимости проб
   const expTotal = expInPeriod.reduce((s, x) => s + (x.amount || 0), 0) + trialCost;
@@ -4043,12 +4061,12 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const pausedIds = new Set((clients || []).filter(c => c.paused).map(c => c.id)); // приостановленные — в прогноз спроса не берём
   const recentDel = orders.filter(o => o.status === "отгружена" && !o.fromKaraganda && new Date(o.date) >= cutoffD && !pausedIds.has(o.clientId));
   const demandWD = {};
-  recentDel.forEach(o => { const wd = new Date(o.date).getDay(); const p = `${o.brand} ${o.grade} ${o.bag_kg}кг`; (demandWD[wd] = demandWD[wd] || {})[p] = (demandWD[wd][p] || 0) + o.bags * o.bag_kg; });
+  recentDel.forEach(o => { const wd = new Date(o.date).getDay(); const p = `${prodName(o)} ${o.bag_kg}кг`; (demandWD[wd] = demandWD[wd] || {})[p] = (demandWD[wd][p] || 0) + o.bags * o.bag_kg; });
   const expectedWk = {};
   for (let i = 1; i <= 7; i++) { const d = new Date(now); d.setDate(d.getDate() + i); const m = demandWD[d.getDay()] || {}; Object.entries(m).forEach(([p, kg]) => { expectedWk[p] = (expectedWk[p] || 0) + kg / 8; }); }
   const stockByProd = {};
   const millSet = new Set(citiesOf(notes).filter(c => c.kind === "mill").map(c => c.id)); // мельница пишет отправки «в минус» — в остаток складов не считаем
-  stock.filter(s => !millSet.has(stockCity(s))).forEach(s => { const p = `${s.brand} ${s.grade} ${s.bag_kg}кг`; stockByProd[p] = (stockByProd[p] || 0) + s.weight_kg; }); // каждая фасовка отдельно
+  stock.filter(s => !millSet.has(stockCity(s))).forEach(s => { const p = `${prodName(s)} ${s.bag_kg}кг`; stockByProd[p] = (stockByProd[p] || 0) + s.weight_kg; }); // каждая фасовка отдельно
   const restock = Object.entries(expectedWk).map(([p, kg]) => ({ p, exp: Math.round(kg), st: Math.round(stockByProd[p] || 0) })).filter(x => x.exp > 0).sort((a, b) => (b.exp - b.st) - (a.exp - a.st));
   const byClientWD = {};
   recentDel.forEach(o => { const c = o.clientName || "?"; const wd = new Date(o.date).getDay(); const k = byClientWD[c] = byClientWD[c] || {}; const v = k[wd] = k[wd] || { kg: 0, days: new Set() }; v.kg += o.bags * o.bag_kg; v.days.add(o.date); });
@@ -4067,7 +4085,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   delivered.forEach(o => {
     const kg = o.bags * o.bag_kg; const rev = kg * (o.price_per_kg || 0);
     if (!o.fromKaraganda) { // приоритеты закупа и фасовки — только по своему складу
-      const pk = `${o.brand} · ${o.grade}`; if (!bp[pk]) bp[pk] = { kg: 0, revenue: 0, orders: 0 }; bp[pk].kg += kg; bp[pk].revenue += rev; bp[pk].orders += 1;
+      const pk = `${prodName(o, " · ")}`; if (!bp[pk]) bp[pk] = { kg: 0, revenue: 0, orders: 0 }; bp[pk].kg += kg; bp[pk].revenue += rev; bp[pk].orders += 1;
       const wk = `${o.bag_kg} кг мешки`; if (!bw[wk]) bw[wk] = { kg: 0, bags: 0 }; bw[wk].kg += kg; bw[wk].bags += o.bags;
     }
     const ck = o.clientName || "?"; if (!bc[ck]) bc[ck] = { kg: 0, revenue: 0 }; bc[ck].kg += kg; bc[ck].revenue += rev;
@@ -4361,7 +4379,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-xs text-gray-500 w-14">Сорт:</span>
-            {[["all", "Все"], ...GRADES.map(g => [g, g])].map(([v, l]) => (
+            {[["all", "Все"], ...FLOUR_GRADES.map(g => [g, g])].map(([v, l]) => (
               <button key={v} onClick={() => setRepGrade(v)} className={`text-xs px-3 py-1.5 rounded-full font-medium ${repGrade === v ? "bg-amber-500 text-white" : "bg-gray-100 text-gray-600"}`}>{l}</button>
             ))}
           </div>
@@ -4611,7 +4629,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
           const kg = g.orders.reduce((s, o) => s + o.bags * o.bag_kg, 0);
           return (<div key={i} className="bg-white border border-gray-100 rounded-xl px-4 py-3 text-sm">
             <div className="flex items-center justify-between flex-wrap gap-2"><div><span className="font-medium">{g.clientName}</span><span className="text-gray-400 ml-2">{g.date}</span></div><Badge color={{ "новая": "blue", "в пути": "yellow", "отгружена": "green", "отменена": "red", "частично": "gray" }[st] || "gray"}>{st}</Badge></div>
-            {g.orders.map(o => <div key={o.id} className="text-gray-500 mt-0.5">{o.brand} {o.grade} {o.bag_kg}кг × {o.bags} = {fmt(o.bags * o.bag_kg)}кг</div>)}
+            {g.orders.map(o => <div key={o.id} className="text-gray-500 mt-0.5">{prodName(o)} {o.bag_kg}кг × {o.bags} = {fmt(o.bags * o.bag_kg)}кг</div>)}
             <div className="text-xs text-gray-400 mt-1">Итого {fmt(kg)} кг{driver ? ` · ${driver.name}` : ""}</div>
           </div>);
         })}</div>;
@@ -4651,7 +4669,7 @@ function TrucksTab({ trucks, orders = [], stock = [], reload, canEdit = true, ci
         logist_phone: d.logist_phone || prev.logist_phone,
         price: d.price ? String(d.price) : prev.price,
       }));
-      const parsed = (d.items || []).filter(i => Number(i.kg) > 0).map(i => ({
+      const parsed = (d.items || []).filter(i => Number(i.kg) > 0).map(fixBran).map(i => ({
         brand: BRANDS.includes(i.brand) ? i.brand : BRANDS[0],
         grade: GRADES.includes(i.grade) ? i.grade : GRADES[0],
         bag_kg: WEIGHTS.includes(Number(i.bag_kg)) ? Number(i.bag_kg) : 50,
@@ -4735,7 +4753,7 @@ function TrucksTab({ trucks, orders = [], stock = [], reload, canEdit = true, ci
   const waLink = n => "https://wa.me/" + String(n || "").replace(/\D/g, "");
 
   // Выгрузка в Excel (CSV) по выбранному месяцу: фуры на склад + прямые фуры с Караганды клиенту.
-  const itemsText = t => (t.items || []).map(i => `${i.brand} ${i.grade} ${i.bag_kg}кг — ${fmt(itemKg(i))} кг`).join("; ");
+  const itemsText = t => (t.items || []).map(i => `${prodName(i)} ${i.bag_kg}кг — ${fmt(itemKg(i))} кг`).join("; ");
   const monthTrucks = cityTrucks.filter(t => (t.date || "").slice(0, 7) === expMonth).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
   const monthDirect = (orders || []).filter(o => o.fromKaraganda && (o.date || "").slice(0, 7) === expMonth).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
   const monthLabel = () => { const [y, m] = expMonth.split("-"); return `${["","янв","фев","мар","апр","май","июн","июл","авг","сен","окт","ноя","дек"][Number(m)]}.${y}`; };
@@ -4756,7 +4774,7 @@ function TrucksTab({ trucks, orders = [], stock = [], reload, canEdit = true, ci
     const head2 = rows.length;
     rows.push(["Дата", "Клиент", "Товар", "Кг", "Стоимость, тг", "Статус"]);
     let dTotalKg = 0, dTotalSum = 0, dShipped = 0;
-    monthDirect.filter(o => o.status !== "отменена").forEach(o => { const kg = o.bags * o.bag_kg; const sum = kg * (o.price_per_kg || 0); if (o.status === "отгружена") { dTotalKg += kg; dTotalSum += sum; dShipped++; } rows.push([o.date, o.clientName || "", `${o.brand} ${o.grade} ${o.bag_kg}кг × ${o.bags}`, Math.round(kg), Math.round(sum), o.status || ""]); });
+    monthDirect.filter(o => o.status !== "отменена").forEach(o => { const kg = o.bags * o.bag_kg; const sum = kg * (o.price_per_kg || 0); if (o.status === "отгружена") { dTotalKg += kg; dTotalSum += sum; dShipped++; } rows.push([o.date, o.clientName || "", `${prodName(o)} ${o.bag_kg}кг × ${o.bags}`, Math.round(kg), Math.round(sum), o.status || ""]); });
     rows.push(["ИТОГО (отгружено)", "", "", Math.round(dTotalKg), Math.round(dTotalSum), `${dShipped} позиций`]);
     downloadXlsx(`Фуры_${expMonth}`, rows, { header: 3, bold: [2, head2 - 1, head2], sheet: "Фуры " + monthLabel() }).catch(e => alert("⚠️ " + (e.message || e)));
   };
@@ -4818,14 +4836,14 @@ function TrucksTab({ trucks, orders = [], stock = [], reload, canEdit = true, ci
               <p className="text-sm font-medium text-gray-700 mb-2">Что в фуре (по позициям)</p>
               {!legacyAccepted && <>
               <div className="grid grid-cols-2 gap-2 mb-2">
-                <Sel value={it.brand} onChange={e => setIt({ ...it, brand: e.target.value })} options={BRANDS} />
-                <Sel value={it.grade} onChange={e => setIt({ ...it, grade: e.target.value })} options={GRADES} />
+                <Sel value={it.brand} onChange={e => setIt(withBrand(it, e.target.value))} options={BRANDS} />
+                {!isBran(it) && <Sel value={it.grade} onChange={e => setIt({ ...it, grade: e.target.value })} options={FLOUR_GRADES} />}
                 <Sel value={it.bag_kg} onChange={e => setIt({ ...it, bag_kg: e.target.value })} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
                 <Inp type="number" placeholder="кг" value={it.kg} onChange={e => setIt({ ...it, kg: e.target.value })} />
               </div>
               <Btn size="sm" variant={editItemIdx != null ? "primary" : "secondary"} onClick={saveItem}>{editItemIdx != null ? "✓ Сохранить позицию" : "+ Добавить позицию"}</Btn>
               </>}
-              {items.length > 0 && <div className="mt-2 space-y-1">{items.map((p, i) => <div key={i} className={`flex items-center justify-between rounded-lg px-3 py-2 text-sm gap-2 ${editItemIdx === i ? "bg-amber-100" : "bg-gray-50"}`}><span className="min-w-0">{p.brand} · {p.grade} · {p.bag_kg}кг</span><span className="font-medium ml-auto whitespace-nowrap">{fmt(itemKg(p))} кг</span>{!legacyAccepted && <><button className="text-gray-400 hover:text-amber-600 flex-shrink-0" title="Изменить" onClick={() => editItem(i)}><Icon name="pencil" size={15} /></button><button className="text-red-400 hover:text-red-600 flex-shrink-0" title="Удалить" onClick={() => removeItem(i)}><Icon name="trash" size={15} /></button></>}</div>)}</div>}
+              {items.length > 0 && <div className="mt-2 space-y-1">{items.map((p, i) => <div key={i} className={`flex items-center justify-between rounded-lg px-3 py-2 text-sm gap-2 ${editItemIdx === i ? "bg-amber-100" : "bg-gray-50"}`}><span className="min-w-0">{prodName(p, " · ")} · {p.bag_kg}кг</span><span className="font-medium ml-auto whitespace-nowrap">{fmt(itemKg(p))} кг</span>{!legacyAccepted && <><button className="text-gray-400 hover:text-amber-600 flex-shrink-0" title="Изменить" onClick={() => editItem(i)}><Icon name="pencil" size={15} /></button><button className="text-red-400 hover:text-red-600 flex-shrink-0" title="Удалить" onClick={() => removeItem(i)}><Icon name="trash" size={15} /></button></>}</div>)}</div>}
             </div>
             <Inp label="Примечание" value={f.note} onChange={e => setF({ ...f, note: e.target.value })} />
           </div>
@@ -4844,7 +4862,7 @@ function TrucksTab({ trucks, orders = [], stock = [], reload, canEdit = true, ci
               <Badge color={t.status === "принята" ? "green" : t.status === "в пути" ? "yellow" : "blue"}>{t.status}</Badge>
             </div>
             <div className="space-y-1 text-sm text-gray-600">
-              {t.items.map((p, i) => <div key={i}>• {p.brand} {p.grade} {p.bag_kg}кг — {fmt(itemKg(p))} кг ({fmt(p.bag_kg > 0 ? Math.round(itemKg(p) / p.bag_kg) : 0)} мешков)</div>)}
+              {t.items.map((p, i) => <div key={i}>• {prodName(p)} {p.bag_kg}кг — {fmt(itemKg(p))} кг ({fmt(p.bag_kg > 0 ? Math.round(itemKg(p) / p.bag_kg) : 0)} мешков)</div>)}
             </div>
             {(t.driver_name || t.car_number || t.whatsapp || t.logist_phone) && (
               <div className="text-xs text-gray-500 mt-2 space-y-0.5">
@@ -5531,7 +5549,7 @@ function AssistantModal({ onClose, orders = [], clients = [], reload }) {
     setPhase("executing"); setErr("");
     try {
       if (a.action === "create_order") {
-        const positions = (p.positions && p.positions.length) ? p.positions : [{ brand: p.brand, grade: p.grade, bag_kg: p.bag_kg, bags: p.bags, price_per_kg: p.price_per_kg }];
+        const positions = ((p.positions && p.positions.length) ? p.positions : [{ brand: p.brand, grade: p.grade, bag_kg: p.bag_kg, bags: p.bags, price_per_kg: p.price_per_kg }]).map(fixBran);
         // Цена — из карточки клиента, если такой товар там есть (ИИ мог ошибиться с ценой); нет в карточке — названная ИИ
         const cli = clients.find(c => c.id === p.clientId);
         await Promise.all(positions.map(pos => dbUpsert("orders", {
@@ -6108,7 +6126,7 @@ async function softInvoiceFromOrders(group, client) {
   const m = {};
   orders.forEach(o => {
     const k = `${o.brand}|${o.grade}|${o.bag_kg}|${o.price_per_kg || 0}`;
-    if (!m[k]) m[k] = { name: `${o.brand} ${o.bag_kg} кг ${o.grade}`, bag_kg: Number(o.bag_kg) || 0, qty: 0, price: Math.round((o.price_per_kg || 0) * (Number(o.bag_kg) || 0)) };
+    if (!m[k]) m[k] = { name: softName(o), bag_kg: Number(o.bag_kg) || 0, qty: 0, price: Math.round((o.price_per_kg || 0) * (Number(o.bag_kg) || 0)) };
     m[k].qty += Number(o.bags) || 0;
   });
   await buildSoftInvoicePdf({
@@ -6278,7 +6296,7 @@ function SoftInvoiceTab({ clients, orders }) {
     const c = clients.find(x => x.id === id);
     setBuyer(c ? c.name : "");
     setRows(c ? (c.prices || []).map(p => ({
-      name: `${p.brand} ${p.bag_kg} кг ${p.grade}`,
+      name: softName(p),
       bag_kg: Number(p.bag_kg) || 0,
       qty: "",
       price: Math.round((p.price_per_kg || 0) * (Number(p.bag_kg) || 0)),
@@ -7700,7 +7718,7 @@ function DebtsTab({ orders, clients, payments = [], users = [], notes = [], relo
                         <div><b>{date.split("-").reverse().join(".")}</b> · {fmt(d.kg)} кг</div>
                         <div className="font-bold text-gray-800">{fmt(d.sum)} тг</div>
                       </div>
-                      <div className="text-xs text-gray-500 mt-1">{d.items.map((o, i) => `${i ? ", " : ""}${o.brand} ${o.grade} ${o.bag_kg}кг×${o.bags}`).join("")}</div>
+                      <div className="text-xs text-gray-500 mt-1">{d.items.map((o, i) => `${i ? ", " : ""}${prodName(o)} ${o.bag_kg}кг×${o.bags}`).join("")}</div>
                       {canEdit && <div className="flex gap-2 mt-2 flex-wrap">{PAY_METHODS.map(([m, ic]) => <Btn key={m} size="sm" variant={m === "Наличные" ? "primary" : "secondary"} onClick={() => markPaid(c, date, m)}>{ic} {m}</Btn>)}</div>}
                     </div>
                   );
@@ -7742,7 +7760,7 @@ function KaragandaTab({ orders, clients, reload, canEdit = true }) {
   const priceFor = (client, brand, grade, bag_kg) => (client?.prices || []).find(p => p.brand === brand && p.grade === grade && Number(p.bag_kg) === Number(bag_kg))?.price_per_kg || null;
   const openAdd = () => { setForm({ clientId: "", date: TODAY(), note: "", positions: [{ ...blankPos }] }); setShowAdd(true); };
   // сменили товар — вписанную цену сбрасываем на «авто из базы» (цена из карточки клиента для нового товара)
-  const updatePos = (i, field, value) => setForm(f => ({ ...f, positions: f.positions.map((p, idx) => idx === i ? { ...p, [field]: value, ...((field === "brand" || field === "grade" || field === "bag_kg") ? { price_per_kg: "" } : {}) } : p) }));
+  const updatePos = (i, field, value) => setForm(f => ({ ...f, positions: f.positions.map((p, idx) => idx === i ? { ...(field === "brand" ? withBrand(p, value) : { ...p, [field]: value }), ...((field === "brand" || field === "grade" || field === "bag_kg") ? { price_per_kg: "" } : {}) } : p) }));
   const addPos = () => setForm(f => ({ ...f, positions: [...f.positions, { ...blankPos }] }));
   const removePos = i => setForm(f => ({ ...f, positions: f.positions.filter((_, idx) => idx !== i) }));
 
@@ -7799,7 +7817,7 @@ function KaragandaTab({ orders, clients, reload, canEdit = true }) {
                 {form.positions.length > 1 && <button onClick={() => removePos(i)} className="absolute top-2 right-2 text-red-400 hover:text-red-600 text-lg leading-none" title="Убрать позицию">✕</button>}
                 <div className="grid grid-cols-2 gap-2">
                   <Sel label="Бренд" value={p.brand} onChange={e => updatePos(i, "brand", e.target.value)} options={BRANDS} />
-                  <Sel label="Сорт" value={p.grade} onChange={e => updatePos(i, "grade", e.target.value)} options={GRADES} />
+                  {!isBran(p) && <Sel label="Сорт" value={p.grade} onChange={e => updatePos(i, "grade", e.target.value)} options={FLOUR_GRADES} />}
                   <Sel label="Фасовка" value={p.bag_kg} onChange={e => updatePos(i, "bag_kg", e.target.value)} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
                   <Inp label="Мешков" type="number" value={p.bags} onChange={e => updatePos(i, "bags", e.target.value)} />
                   <div className="col-span-2"><Inp label="Цена тг/кг" type="number" placeholder="авто из базы" value={p.price_per_kg || ""} onChange={e => updatePos(i, "price_per_kg", e.target.value)} />
@@ -7846,7 +7864,7 @@ function KaragandaTab({ orders, clients, reload, canEdit = true }) {
                       {g.orders.map(o => (
                         <div key={o.id} className="text-sm text-gray-600 flex items-center gap-2 flex-wrap">
                           <span className="bg-amber-100 text-amber-900 font-semibold px-2 py-0.5 rounded-md whitespace-nowrap inline-flex items-center gap-1"><Icon name="box" size={13} />{o.bags} меш. × {o.bag_kg} кг</span>
-                          <span>= <b>{fmt(o.bags * o.bag_kg)} кг</b> · {o.brand} {o.grade}{o.price_per_kg ? ` · ${fmt(o.bags * o.bag_kg * o.price_per_kg)} тг` : ""}</span>
+                          <span>= <b>{fmt(o.bags * o.bag_kg)} кг</b> · {prodName(o)}{o.price_per_kg ? ` · ${fmt(o.bags * o.bag_kg * o.price_per_kg)} тг` : ""}</span>
                           {canEdit && <button onClick={() => del(o)} className="text-red-300 hover:text-red-600 ml-auto" title="Удалить позицию">✕</button>}
                         </div>
                       ))}
@@ -7888,7 +7906,7 @@ function EditGroupModal({ group, clients, reload, onClose, dateLabel = "Дата
   // прежнего товара: 19.10 «Первый сорт» Saniya bakery ушёл по цене высшего (305 вместо 218) в накладную.
   const upd = (i, f, v) => setPositions(ps => ps.map((p, idx) => {
     if (idx !== i) return p;
-    const np = { ...p, [f]: v };
+    const np = f === "brand" ? withBrand(p, v) : { ...p, [f]: v };
     if ((f === "brand" || f === "grade" || f === "bag_kg") && !p.trial) { const lp = priceFor(clientNow, np.brand, np.grade, Number(np.bag_kg)); np.price_per_kg = lp != null ? lp : ""; }
     return np;
   }));
@@ -7899,7 +7917,7 @@ function EditGroupModal({ group, clients, reload, onClose, dateLabel = "Дата
     if (valid.length === 0) { alert("Оставь хотя бы одну позицию (или закрой и удали заявку целиком)."); return; }
     // без цены (товара нет в карточке клиента и цену не вписали) — не сохраняем, иначе заявка уйдёт по 0 тг
     const noPrice = valid.filter(p => !p.trial && !(Number(p.price_per_kg) > 0) && !priceFor(clientNow, p.brand, p.grade, Number(p.bag_kg)));
-    if (noPrice.length) { alert(`Укажи цену тг/кг: ${noPrice.map(p => `${p.brand} ${p.grade} ${p.bag_kg}кг`).join(", ")} — этого товара нет в карточке клиента.`); return; }
+    if (noPrice.length) { alert(`Укажи цену тг/кг: ${noPrice.map(p => `${prodName(p)} ${p.bag_kg}кг`).join(", ")} — этого товара нет в карточке клиента.`); return; }
     setSaving(true);
     const client = clients.find(c => c.id === base.clientId);
     const grpDriver = group.orders.find(o => o.driverId)?.driverId || ""; // водитель заявки (с любой позиции)
@@ -7943,7 +7961,7 @@ function EditGroupModal({ group, clients, reload, onClose, dateLabel = "Дата
             <button onClick={() => rm(i)} className="absolute top-2 right-2 text-red-400 hover:text-red-600 text-lg leading-none" title="Удалить позицию">✕</button>
             <div className="grid grid-cols-2 gap-2">
               <Sel label="Бренд" value={p.brand} onChange={e => upd(i, "brand", e.target.value)} options={BRANDS} />
-              <Sel label="Сорт" value={p.grade} onChange={e => upd(i, "grade", e.target.value)} options={GRADES} />
+              {!isBran(p) && <Sel label="Сорт" value={p.grade} onChange={e => upd(i, "grade", e.target.value)} options={FLOUR_GRADES} />}
               <Sel label="Фасовка" value={p.bag_kg} onChange={e => upd(i, "bag_kg", e.target.value)} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
               <Inp label="Мешков" type="number" value={p.bags} onChange={e => upd(i, "bags", e.target.value)} />
               {p.trial
@@ -8060,7 +8078,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
   const [ooPos, setOoPos] = useState([{ ...ooBlank }]);
   const [ooResolving, setOoResolving] = useState(false);
   const [ooErr, setOoErr] = useState("");
-  const updOo = (i, k, v) => setOoPos(ps => ps.map((p, j) => j === i ? { ...p, [k]: v } : p));
+  const updOo = (i, k, v) => setOoPos(ps => ps.map((p, j) => j === i ? (k === "brand" ? withBrand(p, v) : { ...p, [k]: v }) : p));
   // Позиции обычной заявки клиенту (несколько сортов за раз — общий клиент/дата/водитель)
   const manBlank = { brand: BRANDS[0], grade: GRADES[0], bag_kg: 50, bags: "", price_per_kg: "" };
   const [manPos, setManPos] = useState([{ ...manBlank }]);
@@ -8068,7 +8086,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
   // для нового товара), иначе осталась бы цена прежнего товара. У пробника новой компании карточки нет — не трогаем.
   const updMan = (i, k, v) => setManPos(ps => ps.map((p, j) => {
     if (j !== i) return p;
-    const np = { ...p, [k]: v };
+    const np = k === "brand" ? withBrand(p, v) : { ...p, [k]: v };
     if ((k === "brand" || k === "grade" || k === "bag_kg") && !form.isSample) np.price_per_kg = "";
     return np;
   }));
@@ -8153,7 +8171,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
     if (!aiPickup && !aiDriver) { alert("Сначала выбери водителя — кто повезёт эту заявку."); return; } // при самовывозе грузчика можно определить позже
     // Дубль: такая же заявка (клиент+дата+товар+мешки) уже есть — предупреждаем
     const dupAI = aiResult.find(p => p.clientId && orders.some(x => x.status !== "отменена" && x.clientId === p.clientId && (x.pointId || "") === (p.pointId || "") && x.date === p.date && x.brand === p.brand && x.grade === p.grade && String(x.bag_kg) === String(p.bag_kg) && Number(x.bags) === Number(p.bags)));
-    if (dupAI && !confirm(`Похоже, у «${dupAI.clientFound}» уже есть такая заявка: ${dupAI.brand} ${dupAI.grade} ${dupAI.bag_kg}кг × ${dupAI.bags} на ${String(dupAI.date).split("-").reverse().join(".")}.\nВсё равно добавить? (проверь, не дубль ли)`)) return;
+    if (dupAI && !confirm(`Похоже, у «${dupAI.clientFound}» уже есть такая заявка: ${prodName(dupAI)} ${dupAI.bag_kg}кг × ${dupAI.bags} на ${String(dupAI.date).split("-").reverse().join(".")}.\nВсё равно добавить? (проверь, не дубль ли)`)) return;
     setSaving(true);
     try {
       for (const p of aiResult) {
@@ -8266,7 +8284,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
     // Предупреждение о возможном дубле: точно такая же заявка (клиент+дата+товар+мешки) уже есть
     if (!form.isSample && form.clientId) {
       const dup = validMan.find(p => orders.some(x => x.status !== "отменена" && x.clientId === form.clientId && x.date === form.date && x.brand === p.brand && x.grade === p.grade && String(x.bag_kg) === String(p.bag_kg) && Number(x.bags) === Number(p.bags)));
-      if (dup && !confirm(`Похоже, такая заявка уже есть: ${dup.brand} ${dup.grade} ${dup.bag_kg}кг × ${dup.bags} на ${form.date.split("-").reverse().join(".")}.\nВсё равно добавить? (проверь, не дубль ли)`)) return;
+      if (dup && !confirm(`Похоже, такая заявка уже есть: ${prodName(dup)} ${dup.bag_kg}кг × ${dup.bags} на ${form.date.split("-").reverse().join(".")}.\nВсё равно добавить? (проверь, не дубль ли)`)) return;
     }
     setSavingManual(true);
     // если у клиента на эту дату уже назначен водитель — наследуем его (чтобы новая позиция не «потерялась» у водителя)
@@ -8333,7 +8351,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
                     {[...clients].sort((a, b) => (a.name || "").localeCompare(b.name || "", "ru")).map(c => <option key={c.id} value={c.id}>{c.name}{c.org_name ? ` (${c.org_name})` : ""}{c.address ? ` — ${c.address}` : ""}{c.paused ? " · ⏸ приостановлен" : ""}</option>)}
                   </select>
                 </div>
-                <div className="text-gray-600 mt-1">{p.brand} · {p.grade} · {p.bag_kg}кг × {p.bags} = {fmt(p.bags * p.bag_kg)} кг</div>
+                <div className="text-gray-600 mt-1">{prodName(p, " · ")} · {p.bag_kg}кг × {p.bags} = {fmt(p.bags * p.bag_kg)} кг</div>
                 <div className="text-gray-600">Дата: {p.date} · {p.trial ? <span className="text-orange-600 font-medium">бесплатно</span> : (p.price_per_kg ? fmt(p.price_per_kg) + " тг/кг" : <span className="text-red-500">цена не найдена</span>)}</div>
                 {p.note && <div className="text-amber-800 bg-amber-50 rounded px-2 py-1 mt-1 text-xs flex items-center gap-1"><Icon name="note" size={12} />{p.note}</div>}
               </div>
@@ -8416,7 +8434,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
                     {mergedPositions(g.orders).map((m, mi) => (
                       <div key={mi} className="flex items-center gap-2 flex-wrap text-sm">
                         <span className="bg-amber-100 text-amber-900 font-semibold px-2 py-0.5 rounded-md whitespace-nowrap inline-flex items-center gap-1"><Icon name="box" size={13} />{m.bags} меш. × {m.bag_kg} кг</span>
-                        <span className="text-gray-600">= <b>{fmt(m.bags * m.bag_kg)} кг</b> · {m.brand} {m.grade}{m.trial ? " · на пробу" : ""}</span>
+                        <span className="text-gray-600">= <b>{fmt(m.bags * m.bag_kg)} кг</b> · {prodName(m)}{m.trial ? " · на пробу" : ""}</span>
                         {canEdit && driverFilter == null && priceMismatches(g.orders.filter(o => o.brand === m.brand && o.grade === m.grade && Number(o.bag_kg) === Number(m.bag_kg)), clients.find(c => c.id === g.clientId)).slice(0, 1).map(x => <span key="pm" className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded-full">⚠️ цена {fmt(x.o.price_per_kg)} тг/кг, в карточке {fmt(x.list)}</span>)}
                       </div>
                     ))}
@@ -8506,7 +8524,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
                     {ooPos.length > 1 && <button onClick={() => setOoPos(ps => ps.filter((_, j) => j !== i))} className="absolute top-2 right-2 text-red-400 hover:text-red-600 text-lg leading-none" title="Убрать позицию">✕</button>}
                     <div className="grid grid-cols-2 gap-2">
                       <Sel label="Бренд" value={p.brand} onChange={e => updOo(i, "brand", e.target.value)} options={BRANDS} />
-                      <Sel label="Сорт" value={p.grade} onChange={e => updOo(i, "grade", e.target.value)} options={GRADES} />
+                      {!isBran(p) && <Sel label="Сорт" value={p.grade} onChange={e => updOo(i, "grade", e.target.value)} options={FLOUR_GRADES} />}
                       <Sel label="Фасовка" value={p.bag_kg} onChange={e => updOo(i, "bag_kg", e.target.value)} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
                       <Inp label="Мешков" type="number" value={p.bags} onChange={e => updOo(i, "bags", e.target.value)} />
                       <div className="col-span-2"><Inp label="Цена тг/кг" type="number" placeholder="обязательно" value={p.price_per_kg} onChange={e => updOo(i, "price_per_kg", e.target.value)} /></div>
@@ -8553,7 +8571,7 @@ function TodayTab({ orders, clients, drivers = [], stock = [], notes = [], me = 
                   {manPos.length > 1 && <button onClick={() => setManPos(ps => ps.filter((_, j) => j !== i))} className="absolute top-2 right-2 text-red-400 hover:text-red-600 text-lg leading-none" title="Убрать позицию">✕</button>}
                   <div className="grid grid-cols-2 gap-2">
                     <Sel label="Бренд" value={p.brand} onChange={e => updMan(i, "brand", e.target.value)} options={BRANDS} />
-                    <Sel label="Сорт" value={p.grade} onChange={e => updMan(i, "grade", e.target.value)} options={GRADES} />
+                    {!isBran(p) && <Sel label="Сорт" value={p.grade} onChange={e => updMan(i, "grade", e.target.value)} options={FLOUR_GRADES} />}
                     <Sel label="Фасовка" value={p.bag_kg} onChange={e => updMan(i, "bag_kg", e.target.value)} options={WEIGHTS.map(w => ({ value: w, label: w + " кг" }))} />
                     <Inp label="Мешков" type="number" value={p.bags} onChange={e => updMan(i, "bags", e.target.value)} />
                     {!form.trial && <div className="col-span-2"><Inp label={form.isSample ? "Цена тг/кг (0 = бесплатно)" : "Цена тг/кг"} type="number" min="0" placeholder={form.isSample ? "0 = бесплатно" : "авто из базы"} value={p.price_per_kg || ""} onChange={e => updMan(i, "price_per_kg", e.target.value)} />

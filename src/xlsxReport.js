@@ -41,7 +41,8 @@ const kgOf = o => (Number(o.bags) || 0) * (Number(o.bag_kg) || 0);
 const sumOf = o => kgOf(o) * (Number(o.price_per_kg) || 0);
 const isSale = o => o.status === "отгружена" && !o.isSample && !o.trial && !o.foreign && kgOf(o) > 0;
 // Товар как в шаблоне: «Высший сорт (50) Dala Nan», «1 сорт (25) Darad»
-export const productName = o => `${GRADE_SHORT[o.grade] || o.grade || ""} (${Number(o.bag_kg) || ""}) ${BRAND_LAT[o.brand] || o.brand || ""}`.replace(/\s+/g, " ").trim();
+// Отруби — отдельный товар (бренд «ОТРУБИ», владелец 04.12.2026): «Отруби (20)»
+export const productName = o => (o.brand === "ОТРУБИ" || /отруб/i.test(String(o.grade || ""))) ? `Отруби (${Number(o.bag_kg) || ""})` : `${GRADE_SHORT[o.grade] || o.grade || ""} (${Number(o.bag_kg) || ""}) ${BRAND_LAT[o.brand] || o.brand || ""}`.replace(/\s+/g, " ").trim();
 const payLabel = (method, note) => [METHOD_SHORT[method] || method || "", note || ""].filter(Boolean).join(", ");
 export const clientTitle = c => {
   const name = String(c.name || "Клиент").trim(), org = String(c.org_name || "").trim();

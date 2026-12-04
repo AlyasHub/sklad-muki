@@ -594,8 +594,21 @@ async function listFor(u, table) {
   return [];
 }
 
+// 🌾 Отруби — отдельный товар «ОТРУБИ», а не сорт Дарад/Дала Нан (владелец 04.12.2026). Любую запись с отрубями
+// (старая версия приложения на телефоне, разбор ИИ) пишем с брендом «ОТРУБИ» и сортом «Отруби» — иначе остаток
+// на складе разъедется по разным брендам.
+const BRAN = "ОТРУБИ";
+const branPos = p => p && typeof p === "object" && (/отруб/i.test(String(p.grade || "")) || /отруб/i.test(String(p.brand || ""))) ? { ...p, brand: BRAN, grade: "Отруби" } : p;
+function fixBranItem(table, item) {
+  if (table === "orders" || table === "stock") return branPos(item);
+  if (table === "trucks" && Array.isArray(item.items)) return { ...item, items: item.items.map(branPos) };
+  if (table === "clients" && Array.isArray(item.prices)) return { ...item, prices: item.prices.map(branPos) };
+  return item;
+}
+
 async function upsertFor(u, table, item) {
   if (!item || !item.id) throw new Error("Нет данных");
+  item = fixBranItem(table, item);
   if (u.role === "director") {
     const existing = await dbGet(table, item.id); // точечно по id, не грузим всю таблицу
     if (table === "users" && !item.passhash) item = { ...item, passhash: existing?.passhash }; // без нового пароля — старый хэш
@@ -1031,7 +1044,7 @@ async function deleteFor(u, table, id) {
 // 🤖 ИИ-помощник: свободный текст → СТРОГО один JSON (действие/ответ/уточнение).
 // Само действие НЕ выполняется здесь — сервер только распознаёт и подставляет id клиента/цену/дату;
 // запись делает клиент через обычный upsert (там работает роль-контроль).
-const AI_BRANDS = ["ДАРАД", "ДАЛА НАН"];
+const AI_BRANDS = ["ДАРАД", "ДАЛА НАН", "ОТРУБИ"];
 const AI_GRADES = ["Высший сорт", "Первый сорт", "Отруби"];
 const AI_EXPENSE_CATS = ["Фура/Поставка", "Водители", "Грузчики", "Склад", "Аренда", "Зарплата", "Прочее"];
 const AI_PAY_METHODS = ["Kaspi перевод", "Kaspi QR", "Наличные", "Безнал"];
@@ -1072,7 +1085,7 @@ async function runAssistant(message, debug) {
   const prompt = `Ты — ИИ-помощник склада муки «Darad». Пользователь пишет задачу простым языком, ты определяешь, к чему она относится, и возвращаешь СТРОГО ОДИН JSON-объект без markdown и без пояснений вокруг.
 
 СЕГОДНЯ ${today} (${weekday}). ЗАВТРА ${tomorrow}.
-Бренды: ${AI_BRANDS.join(", ")}. Сорта: ${AI_GRADES.join(", ")}. Фасовки мешков: 2, 5, 10, 25, 50 кг; отруби — мешки 20 кг.
+Бренды: ${AI_BRANDS.join(", ")}. Сорта муки: Высший сорт, Первый сорт. Фасовки мешков: 2, 5, 10, 25, 50 кг. Отруби — ОТДЕЛЬНЫЙ товар, не сорт муки и не марка ДАРАД/ДАЛА НАН: всегда "brand":"ОТРУБИ", "grade":"Отруби", мешки 20 кг.
 Способы оплаты (method): ${AI_PAY_METHODS.join(", ")}.
 Категории расходов (category): ${AI_EXPENSE_CATS.join(", ")}.
 

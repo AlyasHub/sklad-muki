@@ -3,6 +3,8 @@
 import { dbList } from "./_lib.js";
 
 const fmt = n => Number(n || 0).toLocaleString("ru-RU");
+// Отруби — отдельный товар (бренд «ОТРУБИ»): в письме просто «Отруби», не «ОТРУБИ Отруби»
+const pn = x => /отруб/i.test(String(x.grade || "")) ? "Отруби" : `${x.brand} ${x.grade}`;
 
 // Нехватка муки: спрос неотгруженных заявок (новая + в пути) против остатка на складе
 function buildShortages(orders, stock) {
@@ -45,7 +47,7 @@ function buildText(dateStr, day, clients, drivers, orders, stock) {
   const stockBlock = buildStockBlock(stock, orders);
   const shortages = buildShortages(orders || [], stock);
   const shortBlock = shortages.length
-    ? "\n\n⚠️ НЕ ХВАТАЕТ МУКИ ПОД ЗАЯВКИ:\n" + shortages.map(s => `• ${s.brand} ${s.grade} ${s.bag_kg}кг — нужно ${s.need} меш., на складе ${s.have} → не хватает ${s.lack} меш.`).join("\n") + "\nЗакажи приход или перенеси часть заявок."
+    ? "\n\n⚠️ НЕ ХВАТАЕТ МУКИ ПОД ЗАЯВКИ:\n" + shortages.map(s => `• ${pn(s)} ${s.bag_kg}кг — нужно ${s.need} меш., на складе ${s.have} → не хватает ${s.lack} меш.`).join("\n") + "\nЗакажи приход или перенеси часть заявок."
     : "";
   if (!day.length) return `Отчёт за ${dDisplay}\n\nЗа день отгрузок нет.${shortBlock}${stockBlock}`;
   const totalKg = day.reduce((s, o) => s + o.bags * o.bag_kg, 0);
@@ -61,7 +63,7 @@ function buildText(dateStr, day, clients, drivers, orders, stock) {
     const drv = drivers.find(d => d.id === g.orders[0].driverId);
     const gKg = g.orders.reduce((s, o) => s + o.bags * o.bag_kg, 0);
     L.push(`• ${g.name}${pt ? ` [${pt.label || pt.address}]` : (client?.address_label ? ` [${client.address_label}]` : "")}${client?.org_name ? ` (${client.org_name})` : ""} — ${st}${drv ? `, водитель: ${drv.name}` : ""} — ${fmt(gKg)} кг`);
-    g.orders.forEach(o => L.push(`    - ${o.brand} ${o.grade} ${o.bag_kg}кг × ${o.bags} = ${fmt(o.bags * o.bag_kg)} кг${(o.trial || o.isSample) ? " (на пробу, бесплатно)" : ""}`));
+    g.orders.forEach(o => L.push(`    - ${pn(o)} ${o.bag_kg}кг × ${o.bags} = ${fmt(o.bags * o.bag_kg)} кг${(o.trial || o.isSample) ? " (на пробу, бесплатно)" : ""}`));
   });
   const byDrv = {};
   day.forEach(o => { if (!o.driverId) return; const dr = drivers.find(x => x.id === o.driverId); if (!dr) return; byDrv[o.driverId] = byDrv[o.driverId] || { name: dr.name, kg: 0, pay: 0 }; const kg = o.bags * o.bag_kg; byDrv[o.driverId].kg += kg; byDrv[o.driverId].pay += kg * (dr.rate_per_kg || 0); });
