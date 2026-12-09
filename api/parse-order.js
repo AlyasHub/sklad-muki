@@ -5,6 +5,90 @@
 
 import { verifyToken, claudeJson } from "./_lib.js";
 
+// 🔤 Расшифровка сокращений клиентов ДО отправки в ИИ (владелец 09.12.2026: ИИ путал «вс» с воскресеньем,
+// «высш» иногда ставил первым). Границы слова — через буквы: \b в JS кириллицу не видит.
+// Высший: «вс», «в/с», «в.с.», «вш», «выс», «высш», «выш», «вышка». Первый: «1с», «1/с», «1 сорт», «1-й сорт», «п/с», «перв».
+// Число + «м» («20м», «20 м») — мешки. «в с» через пробел, «пс» и «1 с» не трогаем: это может быть предлог/приписка.
+const NL = "(?![а-яёa-z])", PL = "(?<![а-яёa-z])";
+const SORT = "(?:\\s*сорт[а-яё]*)?";
+const RE_TOP = new RegExp(`${PL}(?:в\\s*[\\/\\\\.\\-]\\s*с\\.?|вс|вш|выс\\.?|высш\\.?|выш(?:к[а-яё]{0,2})?\\.?)${SORT}${NL}`, "gi");
+const RE_FIRST = new RegExp(`${PL}(?:(?<![\\d.,])1(?:\\s*[\\/\\\\.\\-]\\s*|)с\\.?|(?<![\\d.,])1\\s*-?\\s*(?:ы?й|ого)?\\s*сорт[а-яё]*|п\\s*[\\/\\\\.\\-]\\s*с\\.?|перв\\.?)${SORT}${NL}`, "gi");
+// Бренды: «дн», «д/н», «д.н.» — ДАЛА НАН; «д» — ДАРАД, но только рядом с сортом или количеством
+// («д вс 20м», «1с д 10м»): в адресах «д» — это «дом» («Кенесары д 40»), его не трогаем.
+const RE_DN = /(?<![а-яёa-z])(?<!\d\s*)д\s*[\/.\\]?\s*н\.?(?![а-яёa-z])/gi; // «через 2 дн» — это дни, не трогаем
+const RE_D = /(?<![а-яёa-z])(?:(?<=сорт[а-яё]*[\s,]{1,3})д(?![а-яёa-z.\d])|д(?![а-яёa-z.\d])(?=[\s,:]{0,3}(?:высший сорт|первый сорт|\d+(?:[.,]\d+)?\s*(?:мешк|кг|тонн|т(?![а-яё])))))/gi;
+export function decodeOrderText(text) {
+  return String(text || "")
+    .replace(/(\d)\s*[мm](?![а-яёa-z\d\-\/])/gi, "$1 мешков") // «10 м-н» (микрорайон) не трогаем
+    .replace(RE_DN, "дала нан")
+    .replace(RE_TOP, "высший сорт")
+    .replace(RE_FIRST, "первый сорт")
+    .replace(RE_D, "дарад");
+}
+
+// 📅 Календарь на 8 дней вперёд — ИИ плохо считает «ближайший четверг», пусть берёт дату из готового списка
+const WD = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
+export function nextDays(today, n = 8) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(today || ""));
+  if (!m) return "";
+  const t0 = Date.UTC(+m[1], +m[2] - 1, +m[3]);
+  return Array.from({ length: n }, (_, i) => { const d = new Date(t0 + i * 86400000); return `${d.toISOString().slice(0, 10)} — ${WD[d.getUTCDay()]}${i === 0 ? " (сегодня)" : i === 1 ? " (завтра)" : ""}`; }).join("; ");
+}
+
+// 📍 Какие адреса клиента названы в тексте (владелец 09.12.2026: клиент пишет «Кенесары», а разбор ставил другую точку).
+// Для каждого адреса берём его «отличительные» слова (улица, название точки, «улица + номер дома»), которых нет в других
+// адресах этого же клиента, и ищем их в тексте с учётом окончаний («Абая»/«Абай», «Сарыарка»/«Сарыарке»).
+const STOP = new Set(["улица", "ул", "проспект", "пр", "просп", "пр-т", "мкр", "микрорайон", "район", "рн", "город", "гор",
+  "астана", "нур", "султан", "казахстан", "дом", "кв", "квартира", "офис", "оф", "здание", "блок", "корпус", "этаж", "шоссе", "переулок", "пер", "трасса",
+  "склад", "склада", "самовывоз", "центр", "точка", "основной", "основная"]); // «самовывоз со склада» — не адрес точки «Склад»
+const WORD = /[а-яәіңғүұқөһa-z]+|\d+/g;
+const words = s => String(s || "").toLowerCase().replace(/ё/g, "е").match(WORD) || [];
+const stem = w => w.length <= 5 ? w.slice(0, Math.max(3, w.length - 1)) : w.slice(0, w.length - 2);
+const skip = w => STOP.has(w) || (w.length === 1 && !/\d/.test(w)); // «ул», «д.», «г.» между улицей и номером
+function addrKeys(s, nameWords) {
+  const ws = words(s), keys = new Set();
+  ws.forEach((w, i) => {
+    if (/^\d/.test(w) || w.length < 3 || STOP.has(w)) return;
+    const st = stem(w);
+    if (nameWords.some(n => n.startsWith(st))) return; // слово из названия клиента — не признак адреса
+    keys.add(st);
+    let j = i + 1; while (ws[j] && skip(ws[j])) j++;
+    if (ws[j] && /^\d+$/.test(ws[j])) keys.add(st + " " + ws[j]);
+  });
+  return keys;
+}
+function keyInText(k, tw) {
+  const [st, n] = k.split(" ");
+  for (let i = 0; i < tw.length; i++) {
+    if (/^\d/.test(tw[i]) || !tw[i].startsWith(st)) continue;
+    if (!n) return true;
+    let j = i + 1; while (tw[j] && skip(tw[j])) j++;
+    if (tw[j] === n) return true;
+  }
+  return false;
+}
+// Какие адреса клиента названы в тексте ("" — основной, иначе id точки). null — у клиента один адрес.
+//  exact — названы точно по УЛИЦЕ (слово есть только в этом адресе: «Сарыарка», «Кенесары 40»);
+//  any   — exact + адреса, на которые текст указывает не однозначно («Кенесары» при точках «Кенесары 40» и «Кенесары 65»)
+//          или только по названию точки («Магазин», «Кофейня» — такие слова пишут и просто так, поэтому это лишь подсказка).
+export function pointsMentioned(c, text) {
+  const cands = [{ id: "", s: c.address || "", l: c.address_label || "" },
+    ...(c.points || []).filter(p => p && p.id).map(p => ({ id: p.id, s: p.address || "", l: p.label || "" }))];
+  if (cands.length < 2) return null;
+  const nameWords = words(`${c.name || ""} ${c.org_name || ""} ${c.contact_name || ""}`);
+  const ks = cands.map(x => addrKeys(x.s, nameWords)), ls = cands.map(x => addrKeys(x.l, nameWords)), tw = words(text);
+  const owners = k => ks.filter(o => o.has(k)).length;
+  const hit = [...new Set(ks.flatMap(o => [...o]))].filter(k => owners(k) < cands.length && keyInText(k, tw));
+  const exactKeys = hit.filter(k => owners(k) === 1);
+  // общее слово («кенеса») не в счёт, если тот же адрес уже уточнён номером дома («кенеса 40»)
+  const vague = hit.filter(k => owners(k) > 1 && !exactKeys.some(e => e.startsWith(k + " ")));
+  const lOwners = k => ls.filter(o => o.has(k)).length;
+  const lHit = [...new Set(ls.flatMap(o => [...o]))].filter(k => lOwners(k) < cands.length && keyInText(k, tw));
+  const exact = cands.filter((x, i) => exactKeys.some(k => ks[i].has(k))).map(x => x.id);
+  const any = cands.filter((x, i) => exact.includes(x.id) || vague.some(k => ks[i].has(k)) || lHit.some(k => ls[i].has(k))).map(x => x.id);
+  return { exact, any };
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Только POST" });
 
@@ -17,6 +101,8 @@ export default async function handler(req, res) {
 
   const { text, clients = [], today, tomorrow, weekday } = req.body || {};
   if (!text || !String(text).trim()) return res.status(400).json({ error: "Пустая заявка" });
+  const t = decodeOrderText(text); // расшифрованный текст: по нему и разбор, и проверки
+  const days = nextDays(today);
 
   const clientInfo = clients.map(c => {
     const prods = (c.products || []).map(p => `${p.grade} ${p.brand} ${p.bag_kg}кг`);
@@ -31,7 +117,13 @@ export default async function handler(req, res) {
 Клиенты и их настройки:
 ${clientInfo}
 Бренды: ДАРАД, ДАЛА НАН, ОТРУБИ. Сорта муки: Высший сорт, Первый сорт. Фасовки: 2,5,10,25,50 кг. Отруби — ОТДЕЛЬНЫЙ товар, не сорт муки и не марка ДАРАД/ДАЛА НАН: всегда "brand":"ОТРУБИ", "grade":"Отруби", мешки 20 кг.
-Заявка: "${text}"
+Заявка: "${t}"${t !== String(text) ? `
+(Исходный текст клиента: "${text}". Сокращения выше уже расшифрованы — товар, сорт и количество бери из расшифровки; имя клиента и адрес можно сверять по любому из двух.)` : ""}
+Сокращения (клиенты пишут кто как):
+- «вс», «в/с», «в.с.», «вш», «выс», «высш», «вышка» = Высший сорт. «вс» в заявке — это ВЫСШИЙ СОРТ, а НЕ воскресенье.
+- «1с», «1/с», «1 сорт», «п/с», «перв», «первый» = Первый сорт.
+- «дн», «д/н» = ДАЛА НАН. «д» рядом с сортом или количеством («д вс 20м») = ДАРАД.
+- Число и буква «м» («20м», «20 м») = мешки: «20м» = 20 мешков.
 Определение клиента (ВАЖНО):
 - Клиента могут назвать по имени, по названию организации, по имени контакта ИЛИ ПРОСТО ПО АДРЕСУ доставки (например «абая 10 мука 500 кг» — найди в списке клиента с адресом, где есть «Абая 10»).
 - Сопоставляй нечётко: опечатки, сокращения, часть адреса, латиница/кириллица («сегафредо» = «Segafredo»).
@@ -43,8 +135,11 @@ ${clientInfo}
 - В одной заявке могут быть позиции на РАЗНЫЕ адреса одного клиента (например «на Абая 20 мешков высшего, на Кенесары 10 мешков первого») — тогда каждая позиция со своим "pointId" (у основного адреса — "").
 - Позиции относи к адресу, после (или перед) которым они перечислены в тексте. Если клиента назвали только по доп. адресу — "clientName" всё равно его точное название из списка, а "pointId" — этот адрес.
 - Не придумывай pointId: только из списка этого клиента.
+- Если в заявке названа улица (или название точки) — сверь её со ВСЕМИ адресами клиента (основным и доп.) и выбери тот, где есть именно эта улица. Не подставляй другую улицу.
 Правила определения даты (всегда возвращай реальную дату в формате YYYY-MM-DD):
-- Если указан день недели (понедельник, вторник, среда и т.д.) — найди БЛИЖАЙШУЮ будущую дату с этим днём недели, считая от сегодня (${today}, ${weekday}). Если этот день недели сегодня — бери сегодня.
+- Если указан день недели (понедельник, вторник, среда и т.д.) — найди БЛИЖАЙШУЮ будущую дату с этим днём недели, считая от сегодня (${today}, ${weekday}). Если этот день недели сегодня — бери сегодня.${days ? `
+- Готовый календарь (бери дату отсюда, не считай сам): ${days}.` : ""}
+- Воскресенье — только если оно написано словом («воскресенье», «в воскресенье», «воскр»). Сокращение «вс» — это высший сорт, не день.
 - "завтра" = ${tomorrow}. "сегодня" = ${today}.
 - Если дата вообще не указана — ставь завтра (${tomorrow}).
 Правила количества:
@@ -72,18 +167,46 @@ ${clientInfo}
   // кг или тонны). Не прошло (новый клиент, необычный товар, «тонну» словами, ошибка Haiku) — тот же
   // разбор повторяется на Sonnet: чуть дольше, зато надёжно.
   const norm = v => String(v || "").trim().toLowerCase();
-  const nums = new Set((String(text).replace(/(\d)[\s\u00a0](?=\d{3}(?!\d))/g, "$1").match(/\d+(?:[.,]\d+)?/g) || []).map(n => Number(n.replace(",", "."))));
+  const nums = new Set((t.replace(/(\d)[\s\u00a0](?=\d{3}(?!\d))/g, "$1").match(/\d+(?:[.,]\d+)?/g) || []).map(n => Number(n.replace(",", "."))));
   const r3 = v => Math.round(v * 1000) / 1000;
   const qtyInText = x => { const b = Number(x.bags), kg = b * Number(x.bag_kg); return [b, kg, kg / 1000].some(v => nums.has(r3(v))); };
   const byName = new Map(clients.map(c => [norm(c.name), c]));
   // Сорт/бренд, названные в тексте: если назван — в разборе должен стоять именно он (Haiku однажды поставила
   // «Высший» на «Первый сорт 10 мешков Сания»: высший у клиента в прайсе тоже есть, проверка выше его пропускала)
-  const said = (pairs) => new Set(pairs.filter(([re]) => re.test(String(text))).map(([, v]) => v));
-  const gradesSaid = said([[/перв|(^|[^\d])1\s*-?\s*(?:й\s*)?(?:сорт|с)(?![а-яё])/i, "первый сорт"], [/высш|в\s*\/\s*с(?![а-яё])/i, "высший сорт"], [/отруб/i, "отруби"]]);
-  const brandsSaid = said([[/дарад|darad/i, "дарад"], [/дала|dala/i, "дала нан"]]);
-  const check = arr => Array.isArray(arr) && arr.length > 0 && arr.every(x => {
-    const c = byName.get(norm(x && x.clientName));
+  // Ищем по расшифрованному тексту (там «1с», «вс» уже стали «первый сорт»/«высший сорт») целыми словами и без названий
+  // клиентов: «Дарад Опт», «ул. Первомайская», «первого числа» сортом/брендом не считаются.
+  const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let ts = t;
+  for (const c of clients) for (const n of [c.name, c.org_name]) if (n && String(n).trim().length >= 3) ts = ts.replace(new RegExp(esc(String(n).trim()), "gi"), " ");
+  const said = (pairs) => new Set(pairs.filter(([re]) => re.test(ts)).map(([, v]) => v));
+  const gradesSaid = said([
+    [/(?<![а-яёa-z])перв(?:ый|ого|ому|ым|ая|ую|ой|ые|ых|ак|яка)?(?![а-яёa-z])(?!\s*(?:числ|раз))/i, "первый сорт"],
+    [/(?<![а-яёa-z])высш(?:ий|его|ему|им|ая|ую|ей|ие|их)?(?![а-яёa-z])/i, "высший сорт"],
+    [/(?<![а-яёa-z])отруб/i, "отруби"]]);
+  const brandsSaid = said([[/(?<![а-яёa-z])(?:дарад|darad)/i, "дарад"], [/(?<![а-яёa-z])(?:дала|dala)(?![а-яёa-z])/i, "дала нан"]]);
+  // Есть ли в тексте хоть какой-то намёк на дату. Нет — значит дата должна быть «завтра» (иначе ИИ что-то придумал).
+  // Лишний намёк не страшен: просто не проверяем дату.
+  const dateHint = /понед|вторн|сред|четв|пятн|суббот|воскр|(?<![а-яёa-z])(?:пн|вт|ср|чт|пт|сб)(?![а-яёa-z])|сегодн|завтр|числ|\d{1,2}\s*[.\/]\s*\d{1,2}|\d{1,2}\s*-?\s*(?:е|го|ое)(?![а-яё])|январ|феврал|март|апрел|мая|июн|июл|август|сентябр|октябр|ноябр|декабр|недел/i.test(t);
+  // Названные в тексте адреса клиента (по исходному тексту, не по расшифровке)
+  const mentionCache = new Map();
+  const mentioned = c => { if (!mentionCache.has(c)) mentionCache.set(c, pointsMentioned(c, text)); return mentionCache.get(c); };
+  const clientOf = x => byName.get(norm(x && x.clientName));
+  // Адреса сверяем, только когда вся заявка — про ОДНОГО клиента: иначе улица другого клиента из того же
+  // сообщения («Булка 10м; Кафе Кенесары 40 3м») может совпасть с точкой первого.
+  const oneClient = arr => new Set(arr.map(x => norm(x && x.clientName))).size === 1;
+  const addrOf = (arr, c) => c && oneClient(arr) ? mentioned(c) : null;
+  const check = arr => Array.isArray(arr) && arr.length > 0
+    // каждый названный сорт/бренд должен попасть хоть в одну позицию (раньше «высший + первый» ИИ мог свести к одному первому)
+    && [...gradesSaid].every(g => arr.some(x => norm(x && x.grade) === g))
+    && [...brandsSaid].every(b => arr.some(x => norm(x && x.brand) === b))
+    // каждый названный адрес клиента должен получить хоть одну позицию
+    && [...new Set(arr.map(clientOf).filter(Boolean))].every(c => { const mp = addrOf(arr, c); return !mp || mp.exact.every(id => arr.some(x => clientOf(x) === c && (x.pointId || "") === id)); })
+    && arr.every(x => {
+    if (!dateHint && tomorrow && x && x.date !== tomorrow) return false;
+    const c = clientOf(x);
     if (clients.length && !c) return false;
+    const mp = addrOf(arr, c);
+    if (mp && mp.any.length && !mp.any.includes(x.pointId || "")) return false; // назвали «Кенесары» — позиция должна идти туда
     if (gradesSaid.size && !gradesSaid.has(norm(x.grade))) return false;
     if (brandsSaid.size && norm(x.brand) !== "отруби" && !brandsSaid.has(norm(x.brand))) return false; // у отрубей своя марка «ОТРУБИ»
     if (x.pointId && !(c && (c.points || []).some(p => p && p.id === x.pointId))) return false;
@@ -95,6 +218,22 @@ ${clientInfo}
   try {
     const out = await claudeJson(key, prompt, { max_tokens: 4000, check });
     if (out.error) return res.status(out.status || 500).json({ error: out.error });
+    // Страховка после ИИ: позиция муки одна, а в тексте назван ровно один сорт/бренд — ставим именно его.
+    // (Позиций несколько — не трогаем: там сорт мог относиться только к одной из них.)
+    // И адрес: у клиента в тексте назван ровно один его адрес — все его позиции идут туда.
+    try {
+      const arr = JSON.parse(out.raw);
+      if (Array.isArray(arr)) {
+        const flour = arr.filter(x => x && norm(x.brand) !== "отруби" && !/отруб/i.test(String(x.grade || "")));
+        if (flour.length === 1) {
+          const g = [...gradesSaid].filter(v => v !== "отруби"), b = [...brandsSaid];
+          if (g.length === 1) flour[0].grade = g[0] === "высший сорт" ? "Высший сорт" : "Первый сорт";
+          if (b.length === 1) flour[0].brand = b[0] === "дарад" ? "ДАРАД" : "ДАЛА НАН";
+        }
+        arr.forEach(x => { const mp = x && addrOf(arr, clientOf(x)); if (mp && mp.exact.length === 1 && mp.any.length === 1) x.pointId = mp.exact[0]; });
+        out.raw = JSON.stringify(arr);
+      }
+    } catch { /* не JSON — отдадим как есть, браузер покажет ошибку */ }
     if ((req.body || {}).debug) return res.status(200).json({ raw: out.raw, model: out.model, stop_reason: out.stop_reason, fallback: !!out.fallback });
     return res.status(200).json({ raw: out.raw });
   } catch (e) {
