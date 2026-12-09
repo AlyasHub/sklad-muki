@@ -45,10 +45,16 @@ const WORD = /[а-яәіңғүұқөһa-z]+|\d+/g;
 const words = s => String(s || "").toLowerCase().replace(/ё/g, "е").match(WORD) || [];
 const stem = w => w.length <= 5 ? w.slice(0, Math.max(3, w.length - 1)) : w.slice(0, w.length - 2);
 const skip = w => STOP.has(w) || (w.length === 1 && !/\d/.test(w)); // «ул», «д.», «г.» между улицей и номером
-function addrKeys(s, nameWords) {
+// Слова товара в адресе/названии точки не считаем (точка «Первый магазин» ≠ «первый сорт»)
+const GOODS = /^(?:перв|высш|сорт|мук|дарад|дала|нан$|отруб|меш)/;
+// Общие слова в названии точки («2 адрес», «Второй адрес», «Магазин», «Цех») пишут и просто так — это лишь подсказка
+const GENERIC = /^(?:адрес|втор|трет|четв|пят|точк|магаз|цех|кафе|кофейн|пекар|филиал|нов|стар|главн)/;
+const UNIT = /^(?:м|m|мш|меш|мешк|мешок|мешка|мешков|кг|т|тн|тонн|тонна|тонны|шт)$/;
+// Ключи адреса: основы слов («кенеса») и «основа + номер дома» («кенеса 40»)
+function addrKeys(s, nameWords, generic) {
   const ws = words(s), keys = new Set();
   ws.forEach((w, i) => {
-    if (/^\d/.test(w) || w.length < 3 || STOP.has(w)) return;
+    if (/^\d/.test(w) || w.length < 3 || STOP.has(w) || GOODS.test(w) || (generic != null && GENERIC.test(w) !== generic)) return;
     const st = stem(w);
     if (nameWords.some(n => n.startsWith(st))) return; // слово из названия клиента — не признак адреса
     keys.add(st);
@@ -57,36 +63,38 @@ function addrKeys(s, nameWords) {
   });
   return keys;
 }
-function keyInText(k, tw) {
-  const [st, n] = k.split(" ");
-  for (let i = 0; i < tw.length; i++) {
-    if (/^\d/.test(tw[i]) || !tw[i].startsWith(st)) continue;
-    if (!n) return true;
-    let j = i + 1; while (tw[j] && skip(tw[j])) j++;
-    if (tw[j] === n) return true;
-  }
-  return false;
-}
 // Какие адреса клиента названы в тексте ("" — основной, иначе id точки). null — у клиента один адрес.
-//  exact — названы точно по УЛИЦЕ (слово есть только в этом адресе: «Сарыарка», «Кенесары 40»);
-//  any   — exact + адреса, на которые текст указывает не однозначно («Кенесары» при точках «Кенесары 40» и «Кенесары 65»)
-//          или только по названию точки («Магазин», «Кофейня» — такие слова пишут и просто так, поэтому это лишь подсказка).
+//  exact — слово из текста указывает ровно на один адрес («Сарыарка»; «Кенесары 40» при «Кенесары 40» и «Кенесары 65»);
+//  any   — exact + адреса, на которые текст указывает не однозначно («Кенесары» при двух точках на Кенесары)
+//          или только общим словом из названия точки («магазин», «2 адрес»).
+// Номер дома решает: «Сейфулина 63» — не точка «Сейфулина 1».
 export function pointsMentioned(c, text) {
   const cands = [{ id: "", s: c.address || "", l: c.address_label || "" },
     ...(c.points || []).filter(p => p && p.id).map(p => ({ id: p.id, s: p.address || "", l: p.label || "" }))];
   if (cands.length < 2) return null;
   const nameWords = words(`${c.name || ""} ${c.org_name || ""} ${c.contact_name || ""}`);
-  const ks = cands.map(x => addrKeys(x.s, nameWords)), ls = cands.map(x => addrKeys(x.l, nameWords)), tw = words(text);
-  const owners = k => ks.filter(o => o.has(k)).length;
-  const hit = [...new Set(ks.flatMap(o => [...o]))].filter(k => owners(k) < cands.length && keyInText(k, tw));
-  const exactKeys = hit.filter(k => owners(k) === 1);
-  // общее слово («кенеса») не в счёт, если тот же адрес уже уточнён номером дома («кенеса 40»)
-  const vague = hit.filter(k => owners(k) > 1 && !exactKeys.some(e => e.startsWith(k + " ")));
-  const lOwners = k => ls.filter(o => o.has(k)).length;
-  const lHit = [...new Set(ls.flatMap(o => [...o]))].filter(k => lOwners(k) < cands.length && keyInText(k, tw));
-  const exact = cands.filter((x, i) => exactKeys.some(k => ks[i].has(k))).map(x => x.id);
-  const any = cands.filter((x, i) => exact.includes(x.id) || vague.some(k => ks[i].has(k)) || lHit.some(k => ls[i].has(k))).map(x => x.id);
-  return { exact, any };
+  // улица + необщие слова названия точки (у некоторых улица записана только в названии: «Второй адрес, нажимеденова»)
+  const ks = cands.map(x => new Set([...addrKeys(x.s, nameWords), ...addrKeys(x.l, nameWords, false)]));
+  const soft = cands.map(x => addrKeys(x.l, nameWords, true));
+  const tw = words(text), n = cands.length, exact = new Set(), vague = new Set();
+  for (let i = 0; i < tw.length; i++) {
+    const w = tw[i]; if (/^\d/.test(w)) continue;
+    let j = i + 1; while (tw[j] && skip(tw[j])) j++;
+    // номер дома — число после улицы, если за ним не идёт «м/мешков/кг/т» («Кенесары 10м» — это 10 мешков, не дом 10)
+    const num = tw[j] && /^\d+$/.test(tw[j]) && !UNIT.test(tw[j + 1] || "") ? tw[j] : null;
+    const sc = ks.map(K => {
+      let on = false, numOk = false, numBad = false;
+      for (const k of K) { const [st, kn] = k.split(" "); if (!w.startsWith(st)) continue; on = true; if (kn && num) { if (kn === num) numOk = true; else numBad = true; } }
+      return { on: on && (numOk || !numBad), numOk };
+    });
+    let hit = sc.map((s, idx) => s.on ? idx : -1).filter(idx => idx >= 0);
+    if (!hit.length || hit.length === n) continue; // слово есть у всех адресов — не признак
+    if (hit.some(idx => sc[idx].numOk)) hit = hit.filter(idx => sc[idx].numOk);
+    hit.forEach(idx => (hit.length === 1 ? exact : vague).add(cands[idx].id));
+  }
+  const sOwners = k => soft.filter(o => o.has(k)).length;
+  soft.forEach((S, idx) => { if ([...S].some(k => sOwners(k) < n && tw.some(w => !/^\d/.test(w) && w.startsWith(k)))) vague.add(cands[idx].id); });
+  return { exact: [...exact], any: [...new Set([...exact, ...vague])] };
 }
 
 export default async function handler(req, res) {
