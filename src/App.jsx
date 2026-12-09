@@ -2506,41 +2506,59 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
 
   // Сохранение ревизии — оптимистично: экран меняется сразу, запись идёт в фоне. Иначе удаление
   // по крестику «подвисало» в ожидании ответа сервера.
-  const saveDoc = (newItems, extra = {}) => {
+  // 📌 «прил. на момент подсчёта» (владелец 09.12.2026: ревизия «гнала»). Раньше подсчёт сравнивался с ТЕКУЩИМ остатком:
+  // после подсчёта уезжали заявки и приходили фуры, разница «плыла», и «Выправить» на следующий день вписывал её второй
+  // раз (08.12 так ушли лишние +43/+38/+22, а после фуры 09.12 экран показывал −320 и −388 мешков).
+  // Теперь при записи позиции запоминаем, сколько в этот момент было в приложении (base), и сравниваем с этим числом;
+  // движения после подсчёта — настоящие, их не трогаем. После «Выправить» ревизия закрывается сама.
+  const base = rev.base || {}, at = rev.at || {};
+  const [fixing, setFixing] = useState(false); // пока идёт «Выправить» — ревизию не меняем (иначе потеряется правка)
+  // quiet: ошибку обработает вызывающий (applyRevision ждёт сохранения)
+  const saveDoc = (newItems, extra = {}, quiet = false) => {
     const doc = { ...rev, id: docId, items: newItems, date: rev.date || TODAY(), updatedAt: new Date().toISOString(), ...extra };
     applyLocal("notes", ns => [...ns.filter(n => n.id !== docId), doc]);
-    dbUpsert("notes", doc).catch(e => { alert("⚠️ Не сохранилось: " + ((e && e.message) || e) + "\nПроверь интернет."); reload("notes"); });
+    const p = dbUpsert("notes", doc);
+    if (!quiet) p.catch(e => { alert("⚠️ Не сохранилось: " + ((e && e.message) || e) + "\nПроверь интернет."); reload("notes"); });
+    return p;
   };
+  const without = (obj, keys) => { const o = { ...obj }; keys.forEach(k => delete o[k]); return o; };
   const addPos = () => {
     const n = Number(form.bags);
-    if (form.bags === "" || isNaN(n) || n < 0) return;
-    saveDoc({ ...items, [curKey]: n });
+    if (fixing || form.bags === "" || isNaN(n) || n < 0) return;
+    saveDoc({ ...items, [curKey]: n }, { base: { ...base, [curKey]: curApp }, at: { ...at, [curKey]: new Date().toISOString() } });
     setForm(f => ({ ...f, bags: "" }));
   };
-  const removePos = k => { const ni = { ...items }; delete ni[k]; saveDoc(ni); };
-  const clearAll = () => { if (!confirm("Очистить всю ревизию и начать заново? Записанные цифры удалятся.")) return; saveDoc({}, { date: TODAY() }); };
-  const editPos = k => { const [b, g, w] = k.split("|"); setForm({ brand: b, grade: g, bag_kg: Number(w), bags: String(items[k]) }); };
+  const removePos = k => { if (!fixing) saveDoc(without(items, [k]), { base: without(base, [k]), at: without(at, [k]) }); };
+  const clearAll = () => { if (fixing || !confirm("Очистить всю ревизию и начать заново? Записанные цифры удалятся.")) return; saveDoc({}, { date: TODAY(), base: {}, at: {} }); };
+  const editPos = k => { if (fixing) return; const [b, g, w] = k.split("|"); setForm({ brand: b, grade: g, bag_kg: Number(w), bags: String(items[k]) }); };
 
+  // Позиция без base записана старой версией (до 09.12.2026) — с чем её сравнивать, уже не узнать: «устарело»
   const rows = Object.keys(items).map(k => {
     const [brand, grade, w] = k.split("|");
-    const actual = Number(items[k]) || 0, app = Math.round(appBal[k] || 0);
-    return { k, brand, grade, bag_kg: Number(w), actual, app, diff: actual - app };
+    const actual = Number(items[k]) || 0, now = Math.round(appBal[k] || 0);
+    const hasBase = base[k] != null && !isNaN(Number(base[k]));
+    const app = hasBase ? Math.round(Number(base[k])) : now;
+    const when = at[k] || "";
+    return { k, brand, grade, bag_kg: Number(w), actual, app, now, moved: hasBase && now !== app, stale: !hasBase, when, diff: actual - app };
   }).sort((a, b) => a.brand.localeCompare(b.brand, "ru") || a.grade.localeCompare(b.grade, "ru") || b.bag_kg - a.bag_kg);
+  const live = rows.filter(r => !r.stale); // устаревшие (старые записи без base) — не считаем и не выправляем
 
-  const shortKg = rows.filter(r => r.diff < 0).reduce((s, r) => s + (-r.diff) * r.bag_kg, 0);
-  const overKg = rows.filter(r => r.diff > 0).reduce((s, r) => s + r.diff * r.bag_kg, 0);
-  const okCnt = rows.filter(r => r.diff === 0).length;
+  const shortKg = live.filter(r => r.diff < 0).reduce((s, r) => s + (-r.diff) * r.bag_kg, 0);
+  const overKg = live.filter(r => r.diff > 0).reduce((s, r) => s + r.diff * r.bag_kg, 0);
+  const okCnt = live.filter(r => r.diff === 0).length;
+  const hhmm = iso => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }); };
 
   // Выправить учёт по факту: на каждую расходящуюся позицию — движение на ТЕКУЩУЮ разницу
   // (реально − приложение). Уникальный id: если пересчитать позже, добавится поправка только на
   // остаточную разницу — после применения разница становится 0, задвоения нет.
-  const [fixing, setFixing] = useState(false);
   const applyRevision = async () => {
-    const bad = rows.filter(r => r.diff !== 0);
+    const bad = live.filter(r => r.diff !== 0);
     if (!bad.length) return;
     const d = TODAY();
-    if (!confirm(`Привести остатки в приложении к тому, что ты насчитал (${bad.length} поз.)?\n\nВ истории склада появятся строки «Ревизия» — их видно и можно отменить.`)) return;
+    if (!confirm(`Привести остатки в приложении к тому, что ты насчитал (${bad.length} поз.)?\n\nВ истории склада появятся строки «Ревизия» — их видно и можно отменить. После этого ревизия закроется.`)) return;
     setFixing(true);
+    const done = []; // записанные позиции — из ревизии убираем, чтобы повторное «Выправить» их не задвоило
+    let ok = false;
     try {
       for (const r of bad) {
         await dbUpsert("stock", {
@@ -2550,13 +2568,22 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
           note: `Ревизия ${d.split("-").reverse().join(".")}: было ${r.app}, по факту ${r.actual} меш.`,
           city: activeCity,
         });
+        done.push(r.k);
       }
-      alert("✓ Готово — остатки в приложении теперь совпадают с тем, что реально на складе.");
+      ok = true;
     } catch (e) {
-      alert("⚠️ Записалось не всё: " + ((e && e.message) || e) + "\nОстаток обновлён — посмотри разницу и при необходимости нажми «Выправить» ещё раз.");
+      alert("⚠️ Записалось не всё: " + ((e && e.message) || e) + "\nЗаписанные позиции убраны из ревизии — нажми «Выправить» ещё раз для остальных.");
     } finally {
-      // ВСЕГДА подтягиваем свежий склад: если запись оборвалась на середине, повторная попытка
-      // должна считать разницу от фактически записанного, а не от устаревших данных (иначе задвоение).
+      const lastApplied = { at: new Date().toISOString(), rows: bad.filter(r => done.includes(r.k)).map(r => ({ k: r.k, app: r.app, actual: r.actual })) };
+      try {
+        // ждём сохранения: если ревизия не закрылась, повторное «Выправить» задвоит поправки — предупреждаем
+        if (ok) await saveDoc({}, { date: TODAY(), base: {}, at: {}, lastApplied }, true);
+        else if (done.length) await saveDoc(without(items, done), { base: without(base, done), at: without(at, done), lastApplied }, true);
+        if (ok) alert("✓ Готово — остатки в приложении приведены к подсчёту. Ревизия закрыта; следующую начинай с нуля.");
+      } catch (e) {
+        alert("⚠️ Остатки выправлены, но ревизия не закрылась (нет связи). НЕ нажимай «Выправить» ещё раз — открой ревизию заново и нажми «Очистить».");
+        reload("notes");
+      }
       await reload("stock");
       setFixing(false);
     }
@@ -2573,6 +2600,12 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
         {rows.length > 0 && <Btn size="sm" variant="secondary" onClick={clearAll}>Очистить</Btn>}
       </div>
       <p className="text-sm text-gray-500">Записывай, сколько мешков <b>реально</b> стоит на складе. Приложение само сравнит с учётом и покажет, где недостача, а где излишек. Мешки 5 и 10 кг можно не считать.</p>
+      {rev.lastApplied && rev.lastApplied.at && !rows.length && (
+        <div className="text-xs text-gray-500 bg-gray-50 border border-gray-100 rounded-xl px-3 py-2">Последняя ревизия выправлена {hhmm(rev.lastApplied.at)} ({(rev.lastApplied.rows || []).length} поз.).</div>
+      )}
+      {rows.some(r => r.stale) && (
+        <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">⚠️ Позиции «устарело» записаны давно{rev.updatedAt ? ` (последняя правка ${hhmm(rev.updatedAt)})` : ""}. С тех пор были отгрузки и приходы, поэтому сравнивать их с сегодняшним остатком нельзя — они не считаются и не выправляются. Нажми «Очистить» и посчитай заново.</div>
+      )}
 
       <div className="bg-white border border-gray-100 rounded-2xl shadow-sm p-4 space-y-3">
         <div className="grid grid-cols-2 gap-3">
@@ -2583,7 +2616,7 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
         </div>
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs text-gray-500">В приложении: <b className={curApp < 0 ? "text-red-600" : "text-gray-700"}>{curApp} меш.</b>{items[curKey] !== undefined && <span className="text-amber-600"> · записано: {items[curKey]}</span>}</span>
-          <Btn onClick={addPos} disabled={form.bags === ""}>{items[curKey] !== undefined ? "Обновить" : "Записать"}</Btn>
+          <Btn onClick={addPos} disabled={fixing || form.bags === ""}>{items[curKey] !== undefined ? "Обновить" : "Записать"}</Btn>
         </div>
       </div>
 
@@ -2600,11 +2633,11 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
             </div>
           </div>
 
-          {rows.some(r => r.diff !== 0) && (
+          {live.some(r => r.diff !== 0) && (
             <div className="bg-white border border-gray-100 rounded-2xl shadow-sm p-4">
               <div className="text-sm font-semibold text-gray-800 mb-1">Привести приложение к факту</div>
               <p className="text-xs text-gray-500 mb-2">Остатки в приложении станут такими, как ты насчитал на складе. По каждой позиции появится строка «Ревизия» в истории склада — видно, что и когда выправили, можно отменить.</p>
-              <Btn onClick={applyRevision} disabled={fixing || rows.every(r => r.diff === 0)}>
+              <Btn onClick={applyRevision} disabled={fixing || live.every(r => r.diff === 0)}>
                 {fixing ? "Выправляю…" : "✅ Выправить остатки по ревизии"}
               </Btn>
             </div>
@@ -2618,11 +2651,14 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
               <div key={r.k} className="grid grid-cols-[1fr_3rem_3.4rem_5.4rem_1.4rem] gap-x-2 items-center px-3 py-2 border-b border-gray-50 last:border-0 text-sm">
                 <span className="min-w-0 cursor-pointer" onClick={() => editPos(r.k)} title="Нажми, чтобы поправить число">
                   {isBran(r) ? <><span className="font-semibold text-gray-900">{BRAN_GRADE}</span> <span className="text-gray-600">{r.bag_kg}кг</span></> : <><span className="font-semibold text-gray-900">{r.brand}</span> <span className="text-gray-600">{r.grade} {r.bag_kg}кг</span></>}
+                  {r.when && <span className="block text-[10px] text-gray-400">посчитано {hhmm(r.when)}{r.moved ? ` · после этого движение, сейчас в прил. ${r.now}` : ""}</span>}
                 </span>
                 <span className="text-right text-gray-500">{r.app}</span>
                 <span className="text-right font-semibold text-gray-900">{r.actual}</span>
                 <span className="text-right">
-                  {r.diff === 0
+                  {r.stale
+                    ? <span className="text-amber-600 font-medium text-xs">устарело</span>
+                    : r.diff === 0
                     ? <span className="text-emerald-600 text-xs font-medium">✓ сходится</span>
                     : r.diff < 0
                       ? <span className="text-red-600 font-bold text-xs">−{-r.diff} меш.</span>
@@ -2631,7 +2667,7 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
                 <button onClick={() => removePos(r.k)} className="text-gray-300 hover:text-red-500 text-right" title="Убрать">✕</button>
               </div>
             ))}
-            <div className="px-3 py-2 text-[11px] text-gray-400">Нажми на позицию — поправить число. {okCnt > 0 ? `Сходится: ${okCnt}.` : ""} «прил.» — сколько числится в приложении.</div>
+            <div className="px-3 py-2 text-[11px] text-gray-400">Нажми на позицию — поправить число. {okCnt > 0 ? `Сходится: ${okCnt}.` : ""} «прил.» — сколько числилось в приложении в момент подсчёта (отгрузки и приходы после него на разницу не влияют).</div>
           </div>
         </>
       )}
