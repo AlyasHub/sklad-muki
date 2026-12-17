@@ -50,6 +50,12 @@ function payText(p, ex, del) {
     if (ex && Number(ex.recon_amount) === Number(p.recon_amount)) return null;
     return `сверка: долг на ${dmy(p.recon)} = ${fmtT(p.recon_amount)} тг${ex ? ` (было по сверке ${fmtT(ex.recon_amount)})` : ""}`;
   }
+  if (p && p.ret) { // возврат муки: мешки на склад, долг меньше
+    const r = p.ret, what = `${r.bags} м. ${r.brand} ${r.grade} ${r.bag_kg}кг`;
+    if (del) return `удалил возврат муки ${what} (${fmtT(p.amount)} тг)${p.date ? ` от ${dmy(p.date)}` : ""}`;
+    if (!ex) return `возврат муки: ${what} — на склад, долг меньше на ${fmtT(p.amount)} тг`;
+    return Number(ex.amount) !== Number(p.amount) || (ex.date || "") !== (p.date || "") ? `изменил возврат муки: ${what}, ${fmtT(p.amount)} тг` : null;
+  }
   const adj = !!(p && p.adjust);
   if (del) return `${adj ? "удалил корректировку по акту сверки" : "удалил оплату"} ${fmtT(p.amount)} тг${p.date ? ` от ${dmy(p.date)}` : ""}`;
   if (!ex) return adj
@@ -251,6 +257,7 @@ export default async function handler(req, res) {
         const rec = ch.table === "trucks" ? await syncTruckStock(u, null, ch.data, { restoring: true }) : ch.data;
         await dbUpsert(ch.table, rec);
         if (ch.table === "cashbox") await syncCashExpense(u, rec, rec.expCity || rec.city || "astana"); // вернуть и копию траты в «Расходы»
+        if (ch.table === "payments" && rec.ret) await syncReturnStock(rec); // возврат муки — вернуть и приход мешков на склад
         await logChange(u, "restore", ch.table, rec);
         return res.status(200).json({ ok: true, table: ch.table, title: ch.title });
       }
@@ -609,6 +616,9 @@ function fixBranItem(table, item) {
 async function upsertFor(u, table, item) {
   if (!item || !item.id) throw new Error("Нет данных");
   item = fixBranItem(table, item);
+  if (table === "payments") item = cleanReturn(item); // возврат муки: проверка и сумма = мешки × вес × цена
+  // приход по возврату клиента (rtn_) пишет только сервер вместе с записью возврата — отдельно его не правим
+  if (table === "stock" && String(item.id).startsWith("rtn_")) throw new Error("Это возврат муки от клиента — правится в карточке клиента");
   if (u.role === "director") {
     const existing = await dbGet(table, item.id); // точечно по id, не грузим всю таблицу
     if (table === "users" && !item.passhash) item = { ...item, passhash: existing?.passhash }; // без нового пароля — старый хэш
@@ -627,6 +637,8 @@ async function upsertFor(u, table, item) {
     }
     if (table === "clients") item = await keepRepOnMove(existing, item); // перенесли из группы торгпреда — он остаётся торгпредом клиента
     if (table === "trucks") item = await syncTruckStock(u, existing, item); // склад и расход по поставке — до записи фуры
+    // возврат муки: мешки на склад ДО записи — сбой оставит лишние мешки (повтор с тем же id допишет), а не скидку по долгу без мешков
+    if (table === "payments" && (item.ret || existing?.ret)) await syncReturnStock(item);
     const out = await dbUpsert(table, item);
     if (table === "orders") await syncOrderStock(existing, item); // движение склада всегда = заявке (пересчёт при правках)
     if (table === "cashbox") await syncCashExpense(u, item, item.expCity || item.city || "astana"); // трата из кассы → копия в «Расходы»
@@ -686,7 +698,7 @@ async function upsertFor(u, table, item) {
       await syncOrderStock(existing, { ...item, city: oCity, ...author }); // движение склада = заявке
       return saved;
     }
-    if (table === "payments") { const cli = await dbGet("clients", item.clientId); if (!cli || !inMy(cli.city || "astana")) throw new Error("Клиент другого города"); const ex = await dbGet("payments", item.id); if (ex) { const exCli = await dbGet("clients", ex.clientId); if (!exCli || !inMy(exCli.city || "astana")) throw new Error("Это оплата другого города"); } { await dbUpsert("payments", item); await logPay(u, item, ex); return; } }
+    if (table === "payments") { const cli = await dbGet("clients", item.clientId); if (!cli || !inMy(cli.city || "astana")) throw new Error("Клиент другого города"); const ex = await dbGet("payments", item.id); if (ex) { const exCli = await dbGet("clients", ex.clientId); if (!exCli || !inMy(exCli.city || "astana")) throw new Error("Это оплата другого города"); } { if (item.ret || ex?.ret) await syncReturnStock(item, cli.city || "astana"); /* мешки — до записи возврата */ await dbUpsert("payments", item); await logPay(u, item, ex); return; } }
     // Касса: менеджер ведёт ТОЛЬКО свою (userId = он сам). Чужую кассу трогать нельзя.
     if (table === "cashbox") {
       const ex = await dbGet("cashbox", item.id); if (ex && (ex.userId || "") && ex.userId !== u.uid) throw new Error("Это чужая касса");
@@ -825,6 +837,7 @@ async function upsertFor(u, table, item) {
       if (!(await repSeesClient(u, cli))) throw new Error("Оплату можно вносить только своим клиентам");
       const ex = await dbGet("payments", item.id); // существующую оплату можно править только по видимому клиенту
       if (ex) { const exCli = await dbGet("clients", ex.clientId); if (!(await repSeesClient(u, exCli))) throw new Error("Это не ваша оплата"); }
+      if (item.ret || ex?.ret) throw new Error("Возврат муки вносит менеджер или директор"); // это движение склада, а склад торгпред не ведёт
       { await dbUpsert("payments", item); await logPay(u, item, ex); return; }
     }
     // Касса: торгпред ведёт ТОЛЬКО свою (userId = он сам). Поля санитизируем, чужую кассу трогать нельзя.
@@ -885,6 +898,28 @@ async function syncOrderStock(existing, item) {
     id: mvId, date, brand: item.brand, grade: item.grade,
     bag_kg, bags: -bags, weight_kg: -(bags * bag_kg), note: `Отгрузка: ${item.clientName || ""}`, city,
   });
+}
+
+// ↩ Возврат муки от клиента (владелец 17.12.2026: «вернули муку — чтоб с долга вычиталось и на склад возвращалось»).
+// Это запись в «Оплатах» с ret = { brand, grade, bag_kg, bags, price_per_kg }: долг уменьшает сама запись (как оплата),
+// adjust:true — не деньги (в приход от клиентов не идёт). Мешки на склад кладёт ТОЛЬКО сервер строкой rtn_<запись>
+// в городе клиента: id постоянный — повторное сохранение не задвоит, удаление записи убирает и приход.
+function cleanReturn(item) {
+  if (!item || !item.ret) return item;
+  const r = item.ret;
+  const bags = Math.round(Number(r.bags) || 0), bag_kg = Number(r.bag_kg) || 0, price = Number(r.price_per_kg) || 0;
+  if (!item.clientId) throw new Error("Возврат: не указан клиент");
+  if (!(bags > 0 && bags <= 100000) || !(bag_kg > 0 && bag_kg <= 1000) || price < 0 || !String(r.brand || "").trim()) throw new Error("Возврат: укажи позицию и число мешков");
+  const ret = branPos({ brand: String(r.brand).trim(), grade: String(r.grade || "").trim(), bag_kg, bags, price_per_kg: price });
+  return { ...item, ret, adjust: true, method: "Возврат", amount: Math.round(bags * bag_kg * price * 100) / 100 };
+}
+async function syncReturnStock(p, city) {
+  const id = "rtn_" + p.id;
+  if (!p.ret) { if (await dbGet("stock", id)) await dbDelete("stock", id); return; } // запись больше не возврат — приход убираем
+  if (!city) { const cli = p.clientId ? await dbGet("clients", p.clientId) : null; city = (cli && cli.city) || "astana"; }
+  const r = p.ret;
+  await dbUpsert("stock", { id, date: p.date || todayAstana(), brand: r.brand, grade: r.grade, bag_kg: r.bag_kg, bags: r.bags,
+    weight_kg: r.bags * r.bag_kg, note: `Возврат от клиента: ${p.clientName || ""}`, city, fromPayment: p.id });
 }
 
 // 💸 ВСЕ траты из кассы → копия в «Расходы» (id cbx_<запись кассы>): раздел «Расходы» руками не ведут, всё пишут
@@ -974,6 +1009,8 @@ async function syncTruckStock(u, existing, item, { restoring = false } = {}) {
 }
 
 async function deleteFor(u, table, id) {
+  // приход по возврату клиента (rtn_) уходит только вместе с самим возвратом (иначе долг уменьшен, а мешков нет)
+  if (table === "stock" && String(id).startsWith("rtn_")) throw new Error("Это возврат муки от клиента — убери его в карточке клиента");
   if ((u.role === "kgdmanager" || u.role === "kgdsenior") && table === "kgd_clients") {
     const ex = await dbGet("kgd_clients", id);
     if (ex) await logChange(u, "delete", "kgd_clients", ex);
@@ -994,7 +1031,7 @@ async function deleteFor(u, table, id) {
     if (table === "trucks") { const ex = await dbGet("trucks", id); if (!ex) return; if (!inMy(ex.city || "astana")) throw new Error("Фура другого города"); await dropTruckMoves(id); await logChange(u, "delete", "trucks", ex); return dbDelete("trucks", id); }
     if (table === "lab") { const ex = await dbGet("lab", id); if (ex && ex.city && !inMy(ex.city)) throw new Error("Анализ другого города"); return dbDelete("lab", id); }
     if (table === "crm") { const ex = await dbGet("crm", id); if (ex && ex.ownerId && ex.ownerId !== u.uid) throw new Error("Чужая запись CRM"); return dbDelete("crm", id); }
-    if (table === "payments") { const ex = await dbGet("payments", id); const cli = ex && await dbGet("clients", ex.clientId); if (!ex || !cli || !inMy(cli.city || "astana")) throw new Error("Оплата другого города"); if (ex.adjust && !ex.recon) throw new Error("Корректировку по акту сверки может убрать только директор"); await dbDelete("payments", id); await logPay(u, ex, null, true); return; }
+    if (table === "payments") { const ex = await dbGet("payments", id); const cli = ex && await dbGet("clients", ex.clientId); if (!ex || !cli || !inMy(cli.city || "astana")) throw new Error("Оплата другого города"); if (ex.adjust && !ex.recon && !ex.ret) throw new Error("Корректировку по акту сверки может убрать только директор"); if (ex.ret) await dbDelete("stock", "rtn_" + id); /* возврат: сначала убираем приход мешков */ await dbDelete("payments", id); await logPay(u, ex, null, true); return; }
     if (table === "cashbox") { const ex = await dbGet("cashbox", id); if (!ex) return; if ((ex.userId || "") !== u.uid) throw new Error("Это чужая касса"); await dbDelete("expenses", "cbx_" + id); return dbDelete("cashbox", id); }
     if (table === "users") {
       const ex = await dbGet("users", id);
@@ -1015,7 +1052,7 @@ async function deleteFor(u, table, id) {
     // Торгпред удаляет только своё
     if (table === "clients") { const ex = await dbGet("clients", id); if (!ex || ex.ownerId !== u.uid) throw new Error("Это не ваш клиент"); await dbDelete("clients", id); await logClient(u, null, ex, true); return; }
     if (table === "orders") { const ex = await dbGet("orders", id); if (!ex) return; const ownSample = !ex.clientId && ex.created_by === u.uid; if (!ownSample) { const cli = await dbGet("clients", ex.clientId); if (!(await repSeesClient(u, cli))) throw new Error("Это не ваша заявка"); } try { await dbDelete("stock", "mv_" + id); } catch {} return dbDelete("orders", id); }
-    if (table === "payments") { const ex = await dbGet("payments", id); const cli = ex && await dbGet("clients", ex.clientId); if (!ex || !(await repSeesClient(u, cli))) throw new Error("Это не ваша оплата"); if (ex.adjust && !ex.recon) throw new Error("Корректировку по акту сверки может убрать только директор"); await dbDelete("payments", id); await logPay(u, ex, null, true); return; }
+    if (table === "payments") { const ex = await dbGet("payments", id); const cli = ex && await dbGet("clients", ex.clientId); if (!ex || !(await repSeesClient(u, cli))) throw new Error("Это не ваша оплата"); if (ex.ret) throw new Error("Возврат муки убирает менеджер или директор"); if (ex.adjust && !ex.recon) throw new Error("Корректировку по акту сверки может убрать только директор"); await dbDelete("payments", id); await logPay(u, ex, null, true); return; }
     if (table === "cashbox") { const ex = await dbGet("cashbox", id); if (!ex) return; if ((ex.userId || "") !== u.uid) throw new Error("Это чужая касса"); await dbDelete("expenses", "cbx_" + id); return dbDelete("cashbox", id); }
     throw new Error("Нет прав на удаление");
   }
@@ -1037,6 +1074,7 @@ async function deleteFor(u, table, id) {
     await dropTruckMoves(id);
   }
   if (table === "cashbox") await dbDelete("expenses", "cbx_" + id); // копия траты в «Расходах»
+  if (table === "payments" && existing?.ret) await dbDelete("stock", "rtn_" + id); // возврат муки — убираем и приход мешков
 
   return dbDelete(table, id);
 }

@@ -333,6 +333,13 @@ const WRITEOFF_REASONS = ["Брак", "Порча", "Пересортица", "�
 const EXPENSE_CATS = ["Фура/Поставка", "Водители", "Грузчики", "Склад", "Аренда", "Зарплата", "Прочее"];
 // Способы оплаты клиента (для отметки «оплачено»)
 const PAY_METHODS = [["Kaspi перевод", "🔴"], ["Kaspi QR", "📲"], ["Наличные", "💵"], ["Безнал", "🏦"]];
+// ↩ Возврат муки от клиента — запись в «Оплатах» с ret (что вернули) и adjust:true (не деньги). Долг уменьшает сама
+// запись, мешки на склад кладёт сервер (rtn_<запись>). См. ReturnForm и syncReturnStock в api/data.js.
+const retWhat = p => { const r = (p && p.ret) || {}; return `${r.bags} м. ${prodName(r)} ${r.bag_kg}кг`; };
+// Подпись записи в списке оплат клиента: возврат / акт сверки / оплата
+const payRowLabel = p => p.ret ? `возврат ${retWhat(p)}` : (p.method || "оплата");
+const payRowIcon = p => p.ret ? "undo" : p.adjust ? "receipt" : "cash";
+const payRowColor = p => p.ret ? "text-violet-600" : p.adjust ? "text-sky-600" : "text-emerald-600";
 // Статусы потенциального клиента в личной CRM (значение → подпись + стиль карточки)
 const CRM_STATUSES = [
   { v: "new", label: "🆕 Новый", cls: "bg-gray-100 text-gray-700" },
@@ -646,6 +653,7 @@ const ICONS = {
   moon: '<path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.5 6.5 0 0 0 11 11z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/>',
   logout: '<path d="M9 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/><path d="M15 16l4-4-4-4M19 12H9"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
 };
 function Icon({ name, size = 22, className = "", stroke = 1.8 }) {
   const p = ICONS[name];
@@ -1818,6 +1826,8 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
       try { await dbDelete("orders", orderId); await reload("orders"); await reload("stock"); } catch (e) { alert("⚠️ Не удалилось: " + (e && e.message ? e.message : e)); }
       return;
     }
+    // Приход по возврату клиента (rtn_<запись>) отдельно не удаляем — иначе долг уменьшен, а мешков нет
+    if (typeof id === "string" && id.startsWith("rtn_")) { alert("Это возврат муки от клиента. Убрать его можно в карточке клиента → «История» (✕ у возврата) — тогда и долг вернётся."); return; }
     if (!confirm("Удалить эту запись со склада? Остаток пересчитается.")) return;
     try { await dbDelete("stock", id); await reload("stock"); } catch (e) { alert("⚠️ Не удалилось: " + (e && e.message ? e.message : e)); }
   };
@@ -2306,7 +2316,7 @@ function StockTab({ stock, orders = [], trucks = [], expenses = [], reload, canE
                               </div>
                               <div className="flex items-center gap-2 flex-shrink-0">
                                 <div className="font-medium whitespace-nowrap">{s.weight_kg > 0 ? "+" : ""}{fmt(s.weight_kg)} кг</div>
-                                {canEdit && <button onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-700" title="Изменить"><Icon name="pencil" size={15} /></button>}
+                                {canEdit && !String(s.id).startsWith("rtn_") && <button onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-700" title="Изменить"><Icon name="pencil" size={15} /></button>}
                                 {canEdit && <button onClick={() => deleteMovement(s.id)} className="text-red-400 hover:text-red-600" title="Удалить">✕</button>}
                               </div>
                             </div>
@@ -2687,6 +2697,79 @@ function RevisionTab({ stock = [], notes = [], reload, applyLocal = () => {}, ac
   );
 }
 
+// ↩ Возврат муки от клиента (владелец 17.12.2026: «клиенты могут вернуть муку — чтоб с долга вычиталось и обратно
+// на склад возвращалось»). Позиции — только те, что клиенту отгружали; цена — последняя цена клиента по позиции.
+// Пишем запись в «Оплаты» (ret, adjust:true): долг уменьшится на мешки × вес × цену, мешки на склад вернёт сервер.
+function ReturnForm({ client, orders = [], debt = null, reload, onClose }) {
+  // id один на всю открытую форму: если запись оборвалась и нажали ещё раз — перезапишется тот же возврат, а не второй
+  const [retId] = useState(uid);
+  const bought = useMemo(() => {
+    const m = new Map();
+    orders.filter(o => o.clientId === client.id && o.status === "отгружена" && !o.isSample && Number(o.bags) > 0 && Number(o.bag_kg) > 0)
+      .sort((a, b) => (b.date || "").localeCompare(a.date || ""))
+      .forEach(o => {
+        const k = `${o.brand}|${o.grade}|${o.bag_kg}`, price = Number(o.price_per_kg) || 0;
+        const x = m.get(k) || m.set(k, { k, brand: o.brand, grade: o.grade, bag_kg: Number(o.bag_kg), price: 0, bags: 0 }).get(k);
+        x.bags += Number(o.bags) || 0;
+        if (!x.price && price > 0) x.price = price; // последняя ненулевая цена (пробные отгрузки — по 0)
+      });
+    return [...m.values()];
+  }, [orders, client.id]);
+  const [k, setK] = useState(bought[0] ? bought[0].k : "");
+  const [bags, setBags] = useState("");
+  const [price, setPrice] = useState(bought[0] ? String(bought[0].price || "") : "");
+  const [date, setDate] = useState(TODAY());
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const pos = bought.find(x => x.k === k);
+  const n = Math.round(Number(bags) || 0), kg = pos ? n * pos.bag_kg : 0, sum = Math.round(kg * (Number(price) || 0));
+  const save = async () => {
+    if (!pos || n <= 0 || busy) return;
+    if (n > pos.bags && !confirm(`Этой позиции клиенту отгружено всего ${fmt(pos.bags)} м., а возврат — ${fmt(n)} м. Точно?`)) return;
+    const over = debt != null && sum > Math.max(0, debt) ? Math.round(sum - Math.max(0, debt)) : 0; // долг меньше суммы возврата
+    if (!confirm(`Возврат от «${client.name}»: ${fmt(n)} м. ${prodName(pos)} ${pos.bag_kg}кг.\n\n• на склад вернётся ${fmt(kg)} кг\n• долг клиента уменьшится на ${fmt(sum)} тг${over ? `\n• у клиента станет переплата ${fmt(over)} тг (если отдашь ему деньги — запиши это в кассе)` : ""}\n\nЗаписать?`)) return;
+    setBusy(true);
+    try {
+      await dbUpsert("payments", { id: retId, clientId: client.id, clientName: client.name, date: date || TODAY(), amount: sum, method: "Возврат", adjust: true,
+        ret: { brand: pos.brand, grade: pos.grade, bag_kg: pos.bag_kg, bags: n, price_per_kg: Number(price) || 0 }, note: note.trim() });
+      await reload("payments"); await reload("stock");
+      onClose();
+    } catch (e) { alert("⚠️ Не сохранилось: " + ((e && e.message) || e)); }
+    setBusy(false);
+  };
+  return (
+    <div className="border-2 border-violet-200 bg-violet-50 rounded-xl p-3 space-y-2">
+      <div className="text-xs text-gray-600">Клиент вернул муку: мешки вернутся на склад, а долг клиента уменьшится на их стоимость.</div>
+      {!bought.length ? (
+        <div className="text-sm text-gray-500">Этому клиенту ещё ничего не отгружали — возвращать нечего.</div>
+      ) : (<>
+        <div className="text-xs font-medium text-gray-500">Что вернули</div>
+        <div className="flex gap-1.5 flex-wrap">
+          {bought.map(x => <button key={x.k} onClick={() => { setK(x.k); setPrice(String(x.price || "")); }} className={`px-2.5 py-1.5 rounded-lg text-xs font-medium ${k === x.k ? "bg-violet-600 text-white" : "bg-white text-gray-700 border border-gray-200"}`}>{prodName(x)} {x.bag_kg}кг</button>)}
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Inp label="Сколько мешков" type="number" inputMode="numeric" value={bags} onChange={e => setBags(e.target.value)} />
+          <Inp label="Цена за кг, тг" type="number" inputMode="decimal" value={price} onChange={e => setPrice(e.target.value)} />
+        </div>
+        <div className="flex items-center gap-2">
+          <input type="date" value={date} onChange={e => setDate(e.target.value)} className="border border-gray-200 rounded-lg px-2 py-1.5 text-sm" />
+          <input value={note} onChange={e => setNote(e.target.value)} placeholder="причина (по желанию)" className="flex-1 min-w-0 border border-gray-200 rounded-lg px-2 py-1.5 text-sm" />
+        </div>
+        {n > 0 && pos && (
+          <div className="text-sm bg-white rounded-lg px-3 py-2 space-y-0.5">
+            <div>На склад: <b className="text-emerald-600">+{fmt(n)} м. · {fmt(kg)} кг</b></div>
+            <div>Долг клиента: <b className="text-violet-600">−{fmt(sum)} тг</b>{!(Number(price) > 0) && <span className="text-gray-400 text-xs"> (цена 0 — долг не изменится)</span>}</div>
+          </div>
+        )}
+      </>)}
+      <div className="flex gap-2">
+        {bought.length > 0 && <Btn size="sm" onClick={save} disabled={!pos || n <= 0 || busy}>{busy ? "Сохраняю…" : "Записать возврат"}</Btn>}
+        <Btn size="sm" variant="secondary" onClick={onClose}>Отмена</Btn>
+      </div>
+    </div>
+  );
+}
+
 function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [], role = "director", myUid = "", reload, canEdit = true, cities = [], activeCity = DEFAULT_CITY, focus = null }) {
   const isRep = role === "rep"; // торгпред видит только своих клиентов (сервер уже отфильтровал)
   // «Свой» клиент торгпреда: в его группе ИЛИ он торгпред клиента (rep_uid) — даже если клиента перенесли в другую группу
@@ -2711,6 +2794,8 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
   // Переход из «Долгов» (история действий): сразу открыть «История и оплаты» этого клиента
   useEffect(() => { if (!focus) return; const c = clients.find(x => x.id === focus.id); if (c) setHistoryClient(c); }, [focus && focus.t]); // eslint-disable-line react-hooks/exhaustive-deps
   const [showPayForm, setShowPayForm] = useState(false); // «клиент закинул сумму» — ручная оплата в счёт долга
+  const [showRet, setShowRet] = useState(false); // ↩ возврат муки от клиента
+  useEffect(() => { setShowRet(false); }, [historyClient && historyClient.id]); // другой клиент — форма возврата закрыта
   const [payForm, setPayForm] = useState({ amount: "", method: "Наличные", date: TODAY(), note: "" });
   const [savingPay, setSavingPay] = useState(false);
   const [showReconcile, setShowReconcile] = useState(false); // сверка долга по акту сверки (только директор)
@@ -2831,7 +2916,11 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
     } catch (e) { const m = String((e && e.message) || e); alert(/payments|PGRST205/i.test(m) ? "Нужно один раз создать таблицу «payments» в Supabase." : "⚠️ Не сохранилось: " + m); }
     finally { setSavingPay(false); }
   };
-  const delPayment = async id => { if (!confirm("Удалить эту оплату? Долг клиента вырастет обратно.")) return; try { await dbDelete("payments", id); await reload("payments"); } catch (e) { alert("⚠️ " + ((e && e.message) || e)); } };
+  const delPayment = async (id, p) => {
+    const ret = p && p.ret;
+    if (!confirm(ret ? `Удалить возврат ${retWhat(p)}? Мешки уйдут со склада, долг клиента вырастет обратно.` : "Удалить эту оплату? Долг клиента вырастет обратно.")) return;
+    try { await dbDelete("payments", id); await reload("payments"); if (ret) await reload("stock"); } catch (e) { alert("⚠️ " + ((e && e.message) || e)); }
+  };
   // Сверка по акту сверки: вбиваем фактический долг из бухгалтерии — система создаёт корректировку
   // на разницу, чтобы долг в приложении сравнялся с актом. Это НЕ оплата-приход (adjust:true),
   // поэтому в отчёты «приход от клиентов» она не попадает. Только директор.
@@ -3227,7 +3316,8 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
         const manualPaid = paidManual(historyClient.id); // внесено «в счёт долга» (всего, вкл. корректировки — для расчёта долга)
         const clientPays = (payments || []).filter(p => p.clientId === historyClient.id);
         const manualReal = clientPays.filter(p => !p.adjust).reduce((s, p) => s + (p.amount || 0), 0); // реальные деньги от клиента
-        const adjustSum = clientPays.filter(p => p.adjust).reduce((s, p) => s + (p.amount || 0), 0); // корректировки по акту сверки
+        const adjustSum = clientPays.filter(p => p.adjust && !p.ret).reduce((s, p) => s + (p.amount || 0), 0); // корректировки по акту сверки
+        const retSum = clientPays.filter(p => p.ret).reduce((s, p) => s + (p.amount || 0), 0); // возвраты муки
         const debtAll = orders.filter(o => o.clientId === historyClient.id && o.status === "отгружена" && !o.paid).reduce((s, o) => s + o.bags * o.bag_kg * (o.price_per_kg || 0), 0) - manualPaid;
         const periods = [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["3month", "3 мес"], ["all", "Всё"], ["custom", "Свой"]];
         return (
@@ -3263,6 +3353,7 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
               <div className="text-emerald-600">Оплачено за период: {fmt(totalPaid)} тг</div>
               {manualReal > 0 && <div className="text-emerald-600">Внесено в счёт долга (всего): {fmt(manualReal)} тг</div>}
               {adjustSum !== 0 && <div className="text-sky-600">Корректировка по акту сверки: {adjustSum > 0 ? "−" : "+"}{fmt(Math.abs(adjustSum))} тг</div>}
+              {retSum !== 0 && <div className="text-violet-600">Возвраты муки (всего): −{fmt(retSum)} тг</div>}
               <div className={debtAll > 0 ? "text-red-600 font-bold" : "text-gray-500"}>{debtAll < 0 ? `Переплата (всего): ${fmt(-debtAll)} тг` : `Текущий долг (всего): ${fmt(debtAll)} тг`}</div>
             </div>
             {(isDirector || (isRep && repMine(historyClient))) && (
@@ -3281,8 +3372,13 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
             {canEdit && <ReconClientBlock client={historyClient} orders={orders} payments={payments} reload={reload} />}
             {canEdit && (
               <div className="mb-3">
-                {!showPayForm ? (
-                  <Btn size="sm" onClick={() => { setShowPayForm(true); setPayForm({ amount: "", method: "Наличные", date: TODAY(), note: "" }); }}><Icon name="cash" size={15} />Клиент закинул сумму</Btn>
+                {showRet ? (
+                  <ReturnForm key={historyClient.id} client={historyClient} orders={orders} debt={clientDebt(historyClient)} reload={reload} onClose={() => setShowRet(false)} />
+                ) : !showPayForm ? (
+                  <div className="flex gap-2 flex-wrap">
+                    <Btn size="sm" onClick={() => { setShowPayForm(true); setPayForm({ amount: "", method: "Наличные", date: TODAY(), note: "" }); }}><Icon name="cash" size={15} />Клиент закинул сумму</Btn>
+                    {!isRep && <Btn size="sm" variant="secondary" onClick={() => setShowRet(true)}><Icon name="undo" size={15} />Возврат муки</Btn>}
+                  </div>
                 ) : (
                   <div className="border-2 border-emerald-200 bg-emerald-50 rounded-xl p-3 space-y-2">
                     <div className="text-xs text-gray-600">Сумма, которую клиент прислал в счёт общего долга — она уменьшит долг.</div>
@@ -3299,8 +3395,8 @@ function ClientsTab({ clients, orders = [], payments = [], users = [], notes = [
                   <div className="mt-2 space-y-1">
                     {(payments || []).filter(p => p.clientId === historyClient.id).sort((a, b) => (b.date || "").localeCompare(a.date || "")).map(p => (
                       <div key={p.id} className="flex items-center justify-between text-xs bg-white border border-gray-100 rounded-lg px-3 py-1.5">
-                        <span className="text-gray-600 inline-flex items-center gap-1"><Icon name={p.adjust ? "receipt" : "cash"} size={13} className={p.adjust ? "text-sky-600" : "text-emerald-600"} />{(p.date || "").split("-").reverse().join(".")} · {p.method || "оплата"}{p.note ? ` · ${p.note}` : ""}</span>
-                        <span className="flex items-center gap-2"><b className={p.adjust ? "text-sky-600" : "text-emerald-600"}>{p.adjust ? (p.amount >= 0 ? "−" : "+") + fmt(Math.abs(p.amount)) : fmt(p.amount)} тг</b>{!p.recon && (!p.adjust || isDirector) && <button onClick={() => delPayment(p.id)} className="text-red-400 hover:text-red-600" title="Удалить">✕</button>}</span>
+                        <span className="text-gray-600 inline-flex items-center gap-1"><Icon name={payRowIcon(p)} size={13} className={payRowColor(p)} />{(p.date || "").split("-").reverse().join(".")} · {payRowLabel(p)}{p.note ? ` · ${p.note}` : ""}</span>
+                        <span className="flex items-center gap-2"><b className={payRowColor(p)}>{p.adjust ? (p.amount >= 0 ? "−" : "+") + fmt(Math.abs(p.amount)) : fmt(p.amount)} тг</b>{!p.recon && (!p.adjust || isDirector || (p.ret && !isRep)) && <button onClick={() => delPayment(p.id, p)} className="text-red-400 hover:text-red-600" title="Удалить">✕</button>}</span>
                       </div>
                     ))}
                   </div>
@@ -7612,10 +7708,10 @@ function DebtsTab({ orders, clients, payments = [], users = [], notes = [], relo
     d.kg += o.bags * o.bag_kg; d.sum += sum; d.items.push(o);
   });
   // Ручные оплаты «в счёт долга» — сумма и список по каждому клиенту
-  const paidByClient = {}, paysByClient = {}, realByClient = {}, adjByClient = {};
-  (payments || []).forEach(p => { const k = p.clientId || ("nm:" + (p.clientName || "")); paidByClient[k] = (paidByClient[k] || 0) + (p.amount || 0); if (p.adjust) adjByClient[k] = (adjByClient[k] || 0) + (p.amount || 0); else realByClient[k] = (realByClient[k] || 0) + (p.amount || 0); (paysByClient[k] = paysByClient[k] || []).push(p); });
+  const paidByClient = {}, paysByClient = {}, realByClient = {}, adjByClient = {}, retByClient = {};
+  (payments || []).forEach(p => { const k = p.clientId || ("nm:" + (p.clientName || "")); paidByClient[k] = (paidByClient[k] || 0) + (p.amount || 0); if (p.ret) retByClient[k] = (retByClient[k] || 0) + (p.amount || 0); else if (p.adjust) adjByClient[k] = (adjByClient[k] || 0) + (p.amount || 0); else realByClient[k] = (realByClient[k] || 0) + (p.amount || 0); (paysByClient[k] = paysByClient[k] || []).push(p); });
   // net = отгружено-неоплачено − внесённые оплаты (и корректировки по актам сверки; может уйти в переплату)
-  Object.values(byClient).forEach(c => { c.paid = paidByClient[c.key] || 0; c.paidReal = realByClient[c.key] || 0; c.adjust = adjByClient[c.key] || 0; c.net = c.total - c.paid; });
+  Object.values(byClient).forEach(c => { c.paid = paidByClient[c.key] || 0; c.paidReal = realByClient[c.key] || 0; c.adjust = adjByClient[c.key] || 0; c.ret = retByClient[c.key] || 0; c.net = c.total - c.paid; });
   // клиенты, у кого оплат больше, чем незакрытых отгрузок (или оплаты без открытых долгов) — показываем как переплату
   const list = Object.values(byClient).filter(c => inGroup(clients.find(x => x.id === c.clientId))).sort((a, b) => b.net - a.net);
   const grand = list.reduce((s, c) => s + Math.max(0, c.net), 0);
@@ -7642,7 +7738,7 @@ function DebtsTab({ orders, clients, payments = [], users = [], notes = [], relo
       alert(/payments|PGRST205/i.test(m) ? "Нужно один раз создать таблицу «payments» в Supabase — попроси инструкцию." : "⚠️ Не сохранилось: " + m);
     } finally { setSavingPay(false); }
   };
-  const delPayment = async id => { if (!confirm("Удалить эту оплату? Долг клиента вырастет обратно.")) return; try { await dbDelete("payments", id); await reload("payments"); } catch (e) { alert("⚠️ " + ((e && e.message) || e)); } };
+  const delPayment = async (id, p) => { const ret = p && p.ret; if (!confirm(ret ? `Удалить возврат ${retWhat(p)}? Мешки уйдут со склада, долг клиента вырастет обратно.` : "Удалить эту оплату? Долг клиента вырастет обратно.")) return; try { await dbDelete("payments", id); await reload("payments"); if (ret) await reload("stock"); } catch (e) { alert("⚠️ " + ((e && e.message) || e)); } };
 
   const selectedList = list.filter(c => selected[c.key]);
   const copyReconcile = () => {
@@ -7726,11 +7822,12 @@ function DebtsTab({ orders, clients, payments = [], users = [], notes = [], relo
             </button>
             {isOpen && (
               <div className="px-4 pb-4 space-y-2 border-t border-gray-50 pt-3">
-                {(c.paidReal !== 0 || c.adjust !== 0) && (
+                {(c.paidReal !== 0 || c.adjust !== 0 || c.ret !== 0) && (
                   <div className="bg-emerald-50 rounded-xl p-3 text-sm">
                     <div className="flex justify-between"><span className="text-gray-600">Отгружено не оплачено</span><b>{fmt(c.total)} тг</b></div>
                     {c.paidReal !== 0 && <div className="flex justify-between text-emerald-700"><span>− внесено оплат</span><b>{fmt(c.paidReal)} тг</b></div>}
                     {c.adjust !== 0 && <div className="flex justify-between text-sky-600"><span>{c.adjust > 0 ? "− корректировка (акт сверки)" : "+ доначислено (акт сверки)"}</span><b>{fmt(Math.abs(c.adjust))} тг</b></div>}
+                    {c.ret !== 0 && <div className="flex justify-between text-violet-600"><span>− возврат муки</span><b>{fmt(c.ret)} тг</b></div>}
                     <div className="flex justify-between border-t border-emerald-200 mt-1 pt-1"><span className="font-medium">Остаток долга</span><b className={c.net > 0 ? "text-red-600" : "text-emerald-600"}>{c.net > 0 ? fmt(c.net) + " тг" : (c.net < 0 ? "переплата " + fmt(-c.net) : "0 тг")}</b></div>
                   </div>
                 )}
@@ -7739,8 +7836,8 @@ function DebtsTab({ orders, clients, payments = [], users = [], notes = [], relo
                   <div className="space-y-1">
                     {pays.map(p => (
                       <div key={p.id} className="flex items-center justify-between text-xs bg-white border border-gray-100 rounded-lg px-3 py-1.5">
-                        <span className="text-gray-600 inline-flex items-center gap-1"><Icon name={p.adjust ? "receipt" : "cash"} size={13} className={p.adjust ? "text-sky-600" : "text-emerald-600"} />{(p.date || "").split("-").reverse().join(".")} · {p.method || "оплата"}{p.note ? ` · ${p.note}` : ""}</span>
-                        <span className="flex items-center gap-2"><b className={p.adjust ? "text-sky-600" : "text-emerald-600"}>{p.adjust ? (p.amount >= 0 ? "−" : "+") + fmt(Math.abs(p.amount)) : fmt(p.amount)} тг</b>{canEdit && !p.recon && (!p.adjust || isDirector) && <button onClick={() => delPayment(p.id)} className="text-red-400 hover:text-red-600" title="Удалить оплату">✕</button>}</span>
+                        <span className="text-gray-600 inline-flex items-center gap-1"><Icon name={payRowIcon(p)} size={13} className={payRowColor(p)} />{(p.date || "").split("-").reverse().join(".")} · {payRowLabel(p)}{p.note ? ` · ${p.note}` : ""}</span>
+                        <span className="flex items-center gap-2"><b className={payRowColor(p)}>{p.adjust ? (p.amount >= 0 ? "−" : "+") + fmt(Math.abs(p.amount)) : fmt(p.amount)} тг</b>{canEdit && !p.recon && (!p.adjust || isDirector || p.ret) && <button onClick={() => delPayment(p.id, p)} className="text-red-400 hover:text-red-600" title="Удалить">✕</button>}</span>
                       </div>
                     ))}
                   </div>

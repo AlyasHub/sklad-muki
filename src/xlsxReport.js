@@ -95,7 +95,7 @@ export function clientMoves(client, orders, payments) {
   // corr — «акт сверки» (не деньги): строкой на листе клиента, в «Оплату» листа «общее» не идёт
   const pays = mine.filter(p => Number(p.amount) && !p.recon && (p.adjust || !by1C(p.date || "")))
     .map(p => ({ date: p.date || "", amount: Number(p.amount) || 0, corr: !!p.adjust,
-      label: p.adjust ? "акт сверки" : payLabel(p.method, String(p.note || "").trim()) }));
+      label: p.ret ? `возврат ${p.ret.bags} м. ${p.ret.brand} ${p.ret.grade} ${p.ret.bag_kg}кг` : p.adjust ? "акт сверки" : payLabel(p.method, String(p.note || "").trim()) }));
   for (const x of osv) if (x.paid) pays.push({ date: x.to, amount: x.paid, corr: false, label: "по 1С" });
   return { ships, pays, anchors };
 }
