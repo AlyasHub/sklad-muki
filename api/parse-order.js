@@ -38,28 +38,55 @@ export function nextDays(today, n = 8) {
 // 📍 Какие адреса клиента названы в тексте (владелец 09.12.2026: клиент пишет «Кенесары», а разбор ставил другую точку).
 // Для каждого адреса берём его «отличительные» слова (улица, название точки, «улица + номер дома»), которых нет в других
 // адресах этого же клиента, и ищем их в тексте с учётом окончаний («Абая»/«Абай», «Сарыарка»/«Сарыарке»).
+// Двойные буквы схлопываем: «Сейфуллина» = «Сейфулина», «Кенессары» = «Кенесары» (владелец 17.12.2026)
+const squeeze = w => w.replace(/([^\d])\1+/g, "$1");
 const STOP = new Set(["улица", "ул", "проспект", "пр", "просп", "пр-т", "мкр", "микрорайон", "район", "рн", "город", "гор",
   "астана", "нур", "султан", "казахстан", "дом", "кв", "квартира", "офис", "оф", "здание", "блок", "корпус", "этаж", "шоссе", "переулок", "пер", "трасса",
-  "склад", "склада", "самовывоз", "центр", "точка", "основной", "основная"]); // «самовывоз со склада» — не адрес точки «Склад»
+  "склад", "склада", "самовывоз", "центр", "точка", "основной", "основная"].map(squeeze)); // «самовывоз со склада» — не адрес точки «Склад»
 const WORD = /[а-яәіңғүұқөһa-z]+|\d+/g;
-const words = s => String(s || "").toLowerCase().replace(/ё/g, "е").match(WORD) || [];
+const BR = "¶"; // перенос строки: номер дома ищем только в той же строке
+// «1с», «2/с» (слитно) — сорт, а не дом «1» (с пробелом «1 с» бывает «с 9 до 12» — не трогаем)
+const words = s => String(s || "").toLowerCase().replace(/ё/g, "е").replace(/(\d)\/?с(?![а-яәіңғүұқөһa-z])/g, "$1 сорт").split(/\r?\n+/)
+  .flatMap((ln, i) => [...(i ? [BR] : []), ...(ln.match(WORD) || []).map(squeeze)]);
 const stem = w => w.length <= 5 ? w.slice(0, Math.max(3, w.length - 1)) : w.slice(0, w.length - 2);
-const skip = w => STOP.has(w) || (w.length === 1 && !/\d/.test(w)); // «ул», «д.», «г.» между улицей и номером
+const skip = w => STOP.has(w) || (w.length === 1 && !/\d/.test(w) && w !== BR); // «ул», «д.», «г.» между улицей и номером
+const isWord = w => w && w !== BR && !/^\d/.test(w);
 // Слова товара в адресе/названии точки не считаем (точка «Первый магазин» ≠ «первый сорт»)
 const GOODS = /^(?:перв|высш|сорт|мук|дарад|дала|нан$|отруб|меш)/;
 // Общие слова в названии точки («2 адрес», «Второй адрес», «Магазин», «Цех») пишут и просто так — это лишь подсказка
 const GENERIC = /^(?:адрес|втор|трет|четв|пят|точк|магаз|цех|кафе|кофейн|пекар|филиал|нов|стар|главн)/;
-const UNIT = /^(?:м|m|мш|меш|мешк|мешок|мешка|мешков|кг|т|тн|тонн|тонна|тонны|шт)$/;
-// Ключи адреса: основы слов («кенеса») и «основа + номер дома» («кенеса 40»)
+// единицы после числа (уже со схлопнутыми буквами: «тонна» — «тона», «килограмм» — «килограм»)
+const UNIT = /^(?:м|m|мш|меш|мешк|мешок|мешка|мешков|мешоч[а-я]*|кг|кило[а-я]*|т|тн|тон|тона|тоны|тону|шт|штук[а-я]*|пач[а-я]*|уп|упак[а-я]*)$/;
+// после числа идёт сорт: «1 сорт», «1с», «1/с», «1-й сорт», «1-го сорта» — это не номер дома
+const isGrade = (ws, j) => /^сорт/.test(ws[j] || "") || (/^(?:й|ый|го|ого)$/.test(ws[j] || "") && /^сорт/.test(ws[j + 1] || ""));
+// Номер дома после слова i (в той же строке): пропускаем «ул», «д.» и до двух слов, которые ok() разрешает
+// («Сакена Сейфуллина 1» — номер 1 относится и к «Сакена»). Число перед «м/мешков/кг/т» или сортом — количество
+// или сорт, а не дом («Кенесары 10м», «1 сорт», «1с»).
+function numAfter(ws, i, ok) {
+  for (let j = i + 1, n = 0; j < ws.length && ws[j] !== BR; j++) {
+    const w = ws[j];
+    if (/^\d/.test(w)) return UNIT.test(ws[j + 1] || "") || isGrade(ws, j + 1) ? null : w;
+    if (skip(w)) continue;
+    if (++n > 2 || !ok(w)) return null;
+  }
+  return null;
+}
+// Ключи адреса: основы слов («кенеса») и «основа + номер дома» («кенеса 40»).
+// Два слова подряд склеиваем: в базе «Сейфу Лина 63/3», а клиент пишет «Сейфулина 63».
 function addrKeys(s, nameWords, generic) {
-  const ws = words(s), keys = new Set();
-  ws.forEach((w, i) => {
-    if (/^\d/.test(w) || w.length < 3 || STOP.has(w) || GOODS.test(w) || (generic != null && GENERIC.test(w) !== generic)) return;
+  const ws = words(s), keys = new Set(), inAddr = w => !GOODS.test(w);
+  const isName = w => nameWords.some(n => n.startsWith(stem(w))); // слово из названия клиента — не признак адреса
+  const add = (w, i) => {
     const st = stem(w);
-    if (nameWords.some(n => n.startsWith(st))) return; // слово из названия клиента — не признак адреса
     keys.add(st);
-    let j = i + 1; while (ws[j] && skip(ws[j])) j++;
-    if (ws[j] && /^\d+$/.test(ws[j])) keys.add(st + " " + ws[j]);
+    const num = numAfter(ws, i, inAddr);
+    if (num) keys.add(st + " " + num);
+  };
+  ws.forEach((w, i) => {
+    if (!isWord(w) || w.length < 3 || STOP.has(w) || GOODS.test(w) || (generic != null && GENERIC.test(w) !== generic) || isName(w)) return;
+    add(w, i);
+    const nx = ws[i + 1];
+    if (isWord(nx) && !skip(nx) && !GOODS.test(nx) && !isName(nx)) add(w + nx, i + 1);
   });
   return keys;
 }
@@ -77,14 +104,25 @@ export function pointsMentioned(c, text) {
   const ks = cands.map(x => new Set([...addrKeys(x.s, nameWords), ...addrKeys(x.l, nameWords, false)]));
   const soft = cands.map(x => addrKeys(x.l, nameWords, true));
   const tw = words(text), n = cands.length, exact = new Set(), vague = new Set();
+  // По пути к номеру дома пропускаем только слова того же адреса («Сакена Сейфуллина 1»), но не другой улицы:
+  // в «Кенесары, Сейфулина 1» единица — дом на Сейфулина, а не на Кенесары.
+  const plainK = ks.map(K => [...K].filter(k => !k.includes(" ")));
+  const owners = w => plainK.map((P, idx) => P.some(st => w.startsWith(st)) ? idx : -1).filter(idx => idx >= 0);
+  const sameAddr = w => { const own = owners(w); return x => owners(x).some(idx => own.includes(idx)); };
   for (let i = 0; i < tw.length; i++) {
-    const w = tw[i]; if (/^\d/.test(w)) continue;
-    let j = i + 1; while (tw[j] && skip(tw[j])) j++;
-    // номер дома — число после улицы, если за ним не идёт «м/мешков/кг/т» («Кенесары 10м» — это 10 мешков, не дом 10)
-    const num = tw[j] && /^\d+$/.test(tw[j]) && !UNIT.test(tw[j + 1] || "") ? tw[j] : null;
+    const w = tw[i]; if (!isWord(w)) continue;
+    const num = numAfter(tw, i, sameAddr(w));
+    // «Сейфу Лина 1» в тексте при «Сейфулина 1» в базе — пробуем и склейку с соседним словом
+    const g = w.length >= 3 && !STOP.has(w) && isWord(tw[i + 1]) && !skip(tw[i + 1]) ? w + tw[i + 1] : null;
+    const numG = g ? numAfter(tw, i + 1, sameAddr(g)) : null;
     const sc = ks.map(K => {
       let on = false, numOk = false, numBad = false;
-      for (const k of K) { const [st, kn] = k.split(" "); if (!w.startsWith(st)) continue; on = true; if (kn && num) { if (kn === num) numOk = true; else numBad = true; } }
+      for (const k of K) {
+        const [st, kn] = k.split(" ");
+        const nm = w.startsWith(st) ? num : g && g.startsWith(st) ? numG : undefined;
+        if (nm === undefined) continue;
+        on = true; if (kn && nm) { if (kn === nm) numOk = true; else numBad = true; }
+      }
       return { on: on && (numOk || !numBad), numOk };
     });
     let hit = sc.map((s, idx) => s.on ? idx : -1).filter(idx => idx >= 0);
@@ -93,7 +131,7 @@ export function pointsMentioned(c, text) {
     hit.forEach(idx => (hit.length === 1 ? exact : vague).add(cands[idx].id));
   }
   const sOwners = k => soft.filter(o => o.has(k)).length;
-  soft.forEach((S, idx) => { if ([...S].some(k => sOwners(k) < n && tw.some(w => !/^\d/.test(w) && w.startsWith(k)))) vague.add(cands[idx].id); });
+  soft.forEach((S, idx) => { if ([...S].some(k => sOwners(k) < n && tw.some(w => isWord(w) && w.startsWith(k)))) vague.add(cands[idx].id); });
   return { exact: [...exact], any: [...new Set([...exact, ...vague])] };
 }
 
