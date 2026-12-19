@@ -95,6 +95,8 @@ export function clientMoves(client, orders, payments) {
   // corr — «акт сверки» (не деньги): строкой на листе клиента, в «Оплату» листа «общее» не идёт
   const pays = mine.filter(p => Number(p.amount) && !p.recon && (p.adjust || !by1C(p.date || "")))
     .map(p => ({ date: p.date || "", amount: Number(p.amount) || 0, corr: !!p.adjust,
+      // ret — возврат муки: на листе клиента строкой оплаты (долг меньше), а в «общее» — минус-строкой отгрузки (кг и сумма меньше)
+      ret: p.ret ? { name: "Возврат: " + productName(p.ret), price: Number(p.ret.price_per_kg) || 0, kg: (Number(p.ret.bags) || 0) * (Number(p.ret.bag_kg) || 0) } : null,
       label: p.ret ? `возврат ${p.ret.bags} м. ${p.ret.brand} ${p.ret.grade} ${p.ret.bag_kg}кг` : p.adjust ? "акт сверки" : payLabel(p.method, String(p.note || "").trim()) }));
   for (const x of osv) if (x.paid) pays.push({ date: x.to, amount: x.paid, corr: false, label: "по 1С" });
   return { ships, pays, anchors };
@@ -248,7 +250,7 @@ function generalPeriods(items, from, to, by) {
   const days = new Set();
   for (const { mv } of items) {
     for (const s of mv.ships) if (inRange(s.date, from, to)) days.add(s.date);
-    for (const p of mv.pays) if (p.date && !p.corr && inRange(p.date, from, to)) days.add(p.date);
+    for (const p of mv.pays) if (p.date && (!p.corr || p.ret) && inRange(p.date, from, to)) days.add(p.date);
   }
   return [...days].sort().map(d => ({ first: d, last: d, title: d, fmt: NF.date }));
 }
@@ -263,18 +265,24 @@ function addGeneralSheet(wb, items, from, to, by = "day") {
     const mFrom = mo.first, mTo = mo.last;
     const rows = items.map(({ client, mv }) => {
       const ships = mv.ships.filter(s => inRange(s.date, mFrom, mTo));
-      const pays = mv.pays.filter(p => !p.corr && inRange(p.date, mFrom, mTo)); // «акт сверки» — не оплата, в «общее» не идёт
-      if (!ships.length && !pays.length) return null; // в блок — только клиенты с движением
+      const pays = mv.pays.filter(p => !p.corr && !p.ret && inRange(p.date, mFrom, mTo)); // «акт сверки» и возврат — не оплата
+      const rets = mv.pays.filter(p => p.ret && inRange(p.date, mFrom, mTo)); // возврат муки — минус-строкой отгрузки
+      if (!ships.length && !pays.length && !rets.length) return null; // в блок — только клиенты с движением
       const lines = new Map(); // за месяц: один товар по одной цене — одной строкой
       for (const s of ships) for (const ln of s.lines) {
         const k = ln.name + "|" + ln.price;
         if (!lines.has(k)) lines.set(k, { name: ln.name, price: ln.price, kg: 0 });
         lines.get(k).kg += ln.kg;
       }
+      for (const p of rets) {
+        const k = p.ret.name + "|" + p.ret.price;
+        if (!lines.has(k)) lines.set(k, { name: p.ret.name, price: p.ret.price, kg: 0 });
+        lines.get(k).kg -= p.ret.kg;
+      }
       // «Оплата» — деньги: при доставке + внесённые, а за период ведомости — сумма из 1С (кредит оборотов).
       // Корректировок по сверке строкой нет: долг на начало блока уже берётся со сверки.
       const pay = ships.reduce((a, s) => a + (s.paidNow ? s.paidNow.amount : 0), 0) + pays.reduce((a, p) => a + p.amount, 0);
-      const first = [...ships.map(s => s.date), ...pays.map(p => p.date)].sort()[0];
+      const first = [...ships.map(s => s.date), ...pays.map(p => p.date), ...rets.map(p => p.date)].sort()[0];
       return { client, opening: round2(balanceBefore(mv, mFrom)), lines: [...lines.values()], pay: round2(pay), first };
     }).filter(Boolean).sort((a, b) => a.first.localeCompare(b.first) || clientTitle(a.client).localeCompare(clientTitle(b.client), "ru"));
     if (!rows.length) continue; // месяц без движения — блок не рисуем

@@ -340,6 +340,9 @@ const retWhat = p => { const r = (p && p.ret) || {}; return `${r.bags} м. ${pro
 const payRowLabel = p => p.ret ? `возврат ${retWhat(p)}` : (p.method || "оплата");
 const payRowIcon = p => p.ret ? "undo" : p.adjust ? "receipt" : "cash";
 const payRowColor = p => p.ret ? "text-violet-600" : p.adjust ? "text-sky-600" : "text-emerald-600";
+// Для отчётов продаж: возврат как «минус-отгрузка» (мешков < 0). paid:true — в долг не идёт (его уже уменьшила запись оплаты).
+const retAsOrder = p => ({ id: "rtn_" + p.id, isRet: true, status: "отгружена", paid: true, date: p.date, clientId: p.clientId, clientName: p.clientName,
+  brand: p.ret.brand, grade: p.ret.grade, bag_kg: Number(p.ret.bag_kg) || 0, bags: -(Number(p.ret.bags) || 0), price_per_kg: Number(p.ret.price_per_kg) || 0 });
 // Статусы потенциального клиента в личной CRM (значение → подпись + стиль карточки)
 const CRM_STATUSES = [
   { v: "new", label: "🆕 Новый", cls: "bg-gray-100 text-gray-700" },
@@ -3991,22 +3994,24 @@ function RepAnalytics({ delivered = [], allMine = [], payments = [] }) {
   const [openCli, setOpenCli] = useState(null);
   const rev = delivered.reduce((s, o) => s + o.bags * o.bag_kg * (o.price_per_kg || 0), 0);
   const kg = delivered.reduce((s, o) => s + o.bags * o.bag_kg, 0);
-  const ordN = new Set(delivered.map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size;
-  const cliN = new Set(delivered.map(o => o.clientId || "nm:" + (o.clientName || "")).filter(Boolean)).size;
+  const sold = delivered.filter(o => !o.isRet); // возвраты (минус-строки) вычитаются из кг/суммы, но это не заявки
+  const retKg = -delivered.filter(o => o.isRet).reduce((s, o) => s + o.bags * o.bag_kg, 0);
+  const ordN = new Set(sold.map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size;
+  const cliN = new Set(sold.map(o => o.clientId || "nm:" + (o.clientName || "")).filter(Boolean)).size;
   let debt = 0; allMine.filter(o => o.status === "отгружена" && !o.paid).forEach(o => { debt += o.bags * o.bag_kg * (o.price_per_kg || 0); });
   (payments || []).forEach(p => { debt -= (p.amount || 0); }); debt = Math.max(0, Math.round(debt));
   const prod = {}; delivered.forEach(o => { const k = `${prodName(o, " · ")} · ${o.bag_kg} кг`; const a = prod[k] = prod[k] || { k, kg: 0, rev: 0 }; a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); });
-  const topProd = Object.values(prod).sort((a, b) => b.kg - a.kg);
+  const topProd = Object.values(prod).filter(p => p.kg > 0).sort((a, b) => b.kg - a.kg);
   const maxProd = topProd.length ? topProd[0].kg : 1;
   const cli = {}; delivered.forEach(o => { const key = o.clientId || "nm:" + (o.clientName || ""); const a = cli[key] = cli[key] || { key, name: o.clientName || "?", kg: 0, rev: 0, prod: {} }; a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); const pk = `${prodName(o)} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + o.bags * o.bag_kg; });
-  const topCli = Object.values(cli).sort((a, b) => b.kg - a.kg);
+  const topCli = Object.values(cli).filter(c => c.kg > 0).sort((a, b) => b.kg - a.kg);
   const maxCli = topCli.length ? topCli[0].kg : 1;
   if (!delivered.length) return <div className="bg-white border border-gray-100 rounded-2xl p-4 text-sm text-gray-400">За этот период отгрузок нет.</div>;
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3">
         <div className="bg-gradient-to-br from-emerald-50 to-green-100 rounded-2xl p-4"><div className="text-xs text-emerald-700 font-medium">Оборот за период</div><div className="text-2xl font-display font-semibold text-emerald-800">{fmt(Math.round(rev))} тг</div></div>
-        <div className="bg-white border border-gray-100 rounded-2xl p-4"><div className="text-xs text-gray-500">Отгружено</div><div className="text-2xl font-display font-semibold text-gray-800">{fmt(kg)} кг</div></div>
+        <div className="bg-white border border-gray-100 rounded-2xl p-4"><div className="text-xs text-gray-500">Отгружено</div><div className="text-2xl font-display font-semibold text-gray-800">{fmt(kg)} кг</div>{retKg > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(retKg)} кг</div>}</div>
         <div className="bg-white border border-gray-100 rounded-2xl p-4"><div className="text-xs text-gray-500">Заявок</div><div className="text-2xl font-display font-semibold text-gray-800">{ordN}</div></div>
         <div className="bg-white border border-gray-100 rounded-2xl p-4"><div className="text-xs text-gray-500">Клиентов</div><div className="text-2xl font-display font-semibold text-gray-800">{cliN}</div></div>
       </div>
@@ -4120,11 +4125,18 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
     return true;
   };
   const filtered = orders.filter(filterFn);
-  const delivered = filtered.filter(o => o.status === "отгружена");
+  // ↩ Возвраты муки от клиентов (запись оплаты с ret) вычитаем из продаж: строка-«минус-отгрузка» (мешков < 0, isRet).
+  // paid:true — в расчёт долга не идёт (долг уже уменьшила сама запись оплаты). В число заявок/клиентов/дней не считаем.
+  const retsIn = list => (list || []).filter(p => p.ret && filterFn(p)).map(retAsOrder);
+  const retInPeriod = retsIn(payments);
+  const delivered = [...filtered.filter(o => o.status === "отгружена"), ...retInPeriod];
+  const sold = delivered.filter(o => !o.isRet); // только отгрузки — для счёта заявок
+  const retKg = -retInPeriod.reduce((s, o) => s + o.bags * o.bag_kg, 0);
+  const retRev = -retInPeriod.reduce((s, o) => s + o.bags * o.bag_kg * (o.price_per_kg || 0), 0);
   const allDelivered = orders.filter(o => o.status === "отгружена");
   const totalKg = delivered.reduce((s, o) => s + o.bags * o.bag_kg, 0);
   const totalRev = delivered.reduce((s, o) => s + o.bags * o.bag_kg * (o.price_per_kg || 0), 0);
-  const ordersCount = new Set(delivered.map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size; // заявок по клиентам, не позициям
+  const ordersCount = new Set(sold.map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size; // заявок по клиентам, не позициям
   // Брак и списания за период (ручные списания со склада с причиной)
   const writeoffs = stock.filter(s => s.weight_kg < 0 && s.reason && filterFn(s));
   const writeoffKg = writeoffs.reduce((sum, s) => sum + Math.abs(s.weight_kg), 0);
@@ -4149,7 +4161,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const ownerOf = o => o.clientId ? (ownerByClient[o.clientId] || null) : (o.created_by_role === "rep" ? o.created_by : null);
   const repAgg = {};
   const repEnsure = id => (repAgg[id] = repAgg[id] || { kg: 0, rev: 0, ordSet: new Set(), cliSet: new Set(), debt: 0 });
-  delivered.forEach(o => { const owner = ownerOf(o); if (!owner) return; const a = repEnsure(owner); a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); a.ordSet.add((o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date); if (o.clientId) a.cliSet.add(o.clientId); });
+  delivered.forEach(o => { const owner = ownerOf(o); if (!owner) return; const a = repEnsure(owner); a.kg += o.bags * o.bag_kg; a.rev += o.bags * o.bag_kg * (o.price_per_kg || 0); if (o.isRet) return; a.ordSet.add((o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date); if (o.clientId) a.cliSet.add(o.clientId); });
   // Долг — по каждому клиенту группы отдельно, как во вкладке «Долги»: переплата одного клиента не гасит долг другого.
   // Разовые/пробники без карточки (ни в одном списке «Клиентов») в долг группы не идут — они видны в «Долги» → «Все клиенты».
   const repNet = {};
@@ -4161,11 +4173,11 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const cityAgg = {};
   const cEnsure = id => (cityAgg[id] = cityAgg[id] || { kg: 0, rev: 0, ordSet: new Set(), debt: 0, exp: 0, deliv: 0, prod: {} });
   cities.forEach(c => cEnsure(c.id));
-  (ordersProp || []).filter(filterFn).filter(o => o.status === "отгружена").forEach(o => { const a = cEnsure(orderCity(o, clients)); const kg = o.bags * o.bag_kg; a.kg += kg; a.rev += kg * (o.price_per_kg || 0); a.ordSet.add((o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date); const pk = `${prodName(o)} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + kg; });
+  [...(ordersProp || []).filter(filterFn).filter(o => o.status === "отгружена"), ...retsIn(paymentsProp)].forEach(o => { const a = cEnsure(orderCity(o, clients)); const kg = o.bags * o.bag_kg; a.kg += kg; a.rev += kg * (o.price_per_kg || 0); if (!o.isRet) a.ordSet.add((o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date); const pk = `${prodName(o)} ${o.bag_kg}кг`; a.prod[pk] = (a.prod[pk] || 0) + kg; });
   (ordersProp || []).filter(o => o.status === "отгружена" && !o.paid).forEach(o => { const sum = o.bags * o.bag_kg * (o.price_per_kg || 0); if (sum > 0) cEnsure(orderCity(o, clients)).debt += sum; });
   (paymentsProp || []).forEach(p => { const cl = clients.find(c => c.id === p.clientId); cEnsure(cl ? clientCity(cl) : DEFAULT_CITY).debt -= (p.amount || 0); });
   (expensesProp || []).filter(x => x.fromCashbox).filter(filterFn).forEach(x => { const a = cEnsure(x.city || DEFAULT_CITY); a.exp += (x.amount || 0); if (/фура|поставк|перемещ|доставк/i.test(x.category || "")) a.deliv += (x.amount || 0); });
-  const cityStats = cities.map(c => { const a = cityAgg[c.id]; return { ...c, kg: a.kg, rev: a.rev, orders: a.ordSet.size, debt: Math.max(0, Math.round(a.debt)), exp: Math.round(a.exp), deliv: Math.round(a.deliv), delivPerKg: a.kg ? a.deliv / a.kg : 0, profit: Math.round(a.rev - a.exp), topProd: Object.entries(a.prod).sort((x, y) => y[1] - x[1]).slice(0, 5) }; }).sort((a, b) => (a.kind === "mill" ? 1 : 0) - (b.kind === "mill" ? 1 : 0) || b.rev - a.rev);
+  const cityStats = cities.map(c => { const a = cityAgg[c.id]; return { ...c, kg: a.kg, rev: a.rev, orders: a.ordSet.size, debt: Math.max(0, Math.round(a.debt)), exp: Math.round(a.exp), deliv: Math.round(a.deliv), delivPerKg: a.kg ? a.deliv / a.kg : 0, profit: Math.round(a.rev - a.exp), topProd: Object.entries(a.prod).filter(([, kg]) => kg > 0).sort((x, y) => y[1] - x[1]).slice(0, 5) }; }).sort((a, b) => (a.kind === "mill" ? 1 : 0) - (b.kind === "mill" ? 1 : 0) || b.rev - a.rev);
   // Расходы за период
   const expInPeriod = expenses.filter(filterFn);
   const expByCat = {};
@@ -4217,7 +4229,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   delivered.forEach(o => {
     const kg = o.bags * o.bag_kg; const rev = kg * (o.price_per_kg || 0);
     if (!o.fromKaraganda) { // приоритеты закупа и фасовки — только по своему складу
-      const pk = `${prodName(o, " · ")}`; if (!bp[pk]) bp[pk] = { kg: 0, revenue: 0, orders: 0 }; bp[pk].kg += kg; bp[pk].revenue += rev; bp[pk].orders += 1;
+      const pk = `${prodName(o, " · ")}`; if (!bp[pk]) bp[pk] = { kg: 0, revenue: 0, orders: 0 }; bp[pk].kg += kg; bp[pk].revenue += rev; if (!o.isRet) bp[pk].orders += 1;
       const wk = `${o.bag_kg} кг мешки`; if (!bw[wk]) bw[wk] = { kg: 0, bags: 0 }; bw[wk].kg += kg; bw[wk].bags += o.bags;
     }
     const ck = o.clientName || "?"; if (!bc[ck]) bc[ck] = { kg: 0, revenue: 0 }; bc[ck].kg += kg; bc[ck].revenue += rev;
@@ -4254,12 +4266,14 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const repKg = repFiltered.reduce((s, o) => s + o.bags * o.bag_kg, 0);
   const repBags = repFiltered.reduce((s, o) => s + (Number(o.bags) || 0), 0);
   const repRev = repFiltered.reduce((s, o) => s + o.bags * o.bag_kg * (o.price_per_kg || 0), 0);
-  const repOrdersCount = new Set(repFiltered.map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size;
-  const repDays = new Set(repFiltered.map(o => o.date)).size;
+  const repSold = repFiltered.filter(o => !o.isRet); // заявки, дни с продажами и цены — только по отгрузкам
+  const repOrdersCount = new Set(repSold.map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size;
+  const repDays = new Set(repSold.map(o => o.date)).size;
+  const repRetKg = -repFiltered.filter(o => o.isRet).reduce((s, o) => s + o.bags * o.bag_kg, 0);
   // Средняя цена продаж — взвешенная по объёму, бесплатные (пробы) не считаем
   const repPricedKg = repFiltered.filter(o => (o.price_per_kg || 0) > 0).reduce((s, o) => s + o.bags * o.bag_kg, 0);
-  const repAvgPrice = repPricedKg ? repRev / repPricedKg : 0;
-  const repPriceList = [...new Set(repFiltered.filter(o => (o.price_per_kg || 0) > 0).map(o => o.price_per_kg))];
+  const repAvgPrice = repPricedKg > 0 && repRev > 0 ? repRev / repPricedKg : 0; // за период только возвраты — цены нет
+  const repPriceList = [...new Set(repSold.filter(o => (o.price_per_kg || 0) > 0).map(o => o.price_per_kg))];
   const repMinPrice = repPriceList.length ? Math.min(...repPriceList) : 0;
   const repMaxPrice = repPriceList.length ? Math.max(...repPriceList) : 0;
   const repByClient = {};
@@ -4270,7 +4284,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const repDates = Object.entries(repByDate).sort((a, b) => b[0].localeCompare(a[0]));
   const repFilterName = `${repBrand === "all" ? "все бренды" : repBrand} · ${repGrade === "all" ? "все сорта" : repGrade} · ${repPacks.length ? repPacks.join("+") + " кг" : "все фасовки"}`;
   const downloadRep = () => {
-    const rows = [["Фильтр", repFilterName], ["Итого кг", repKg], ["Мешков", repBags], ["Сумма тг", Math.round(repRev)], ["Средняя цена тг/кг", Math.round(repAvgPrice)], [],
+    const rows = [["Фильтр", repFilterName], ["Итого кг", repKg], ["Мешков", repBags], ["Сумма тг", Math.round(repRev)], ["Средняя цена тг/кг", Math.round(repAvgPrice)], ["Возвраты кг (уже вычтены)", repRetKg ? -repRetKg : 0],
       ["Клиент", "Мешков", "Кг", "Сумма тг", "Ср. цена тг/кг", "Доля %"]];
     repClients.forEach(([name, v]) => rows.push([name, v.bags, v.kg, Math.round(v.rev), v.kg ? Math.round(v.rev / v.kg) : 0, repKg ? Math.round(v.kg / repKg * 1000) / 10 : 0]));
     rows.push([]);
@@ -4365,8 +4379,8 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
       {periodPicker}
       {excelCard}
       <div className="grid grid-cols-2 gap-3">
-        <div className="bg-gradient-to-br from-emerald-50 to-green-100 rounded-2xl p-4"><div className="text-xs text-emerald-700 font-medium">Отгружено</div><div className="text-2xl font-bold text-emerald-800">{fmt(totalKg)} кг</div></div>
-        <div className="bg-gradient-to-br from-amber-50 to-orange-100 rounded-2xl p-4"><div className="text-xs text-amber-700 font-medium">Сумма отгрузок</div><div className="text-2xl font-bold text-amber-800">{fmt(totalRev)} тг</div></div>
+        <div className="bg-gradient-to-br from-emerald-50 to-green-100 rounded-2xl p-4"><div className="text-xs text-emerald-700 font-medium">Отгружено</div><div className="text-2xl font-bold text-emerald-800">{fmt(totalKg)} кг</div>{retKg > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(retKg)} кг</div>}</div>
+        <div className="bg-gradient-to-br from-amber-50 to-orange-100 rounded-2xl p-4"><div className="text-xs text-amber-700 font-medium">Сумма отгрузок</div><div className="text-2xl font-bold text-amber-800">{fmt(totalRev)} тг</div>{retRev > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(Math.round(retRev))} тг</div>}</div>
         <div className="bg-gradient-to-br from-blue-50 to-blue-100 rounded-2xl p-4"><div className="text-xs text-blue-700 font-medium">Заявок</div><div className="text-2xl font-bold text-blue-800">{ordersCount}</div></div>
         <div className="bg-gradient-to-br from-purple-50 to-purple-100 rounded-2xl p-4"><div className="text-xs text-purple-700 font-medium">Зарплаты (выплачено)</div><div className="text-2xl font-bold text-purple-800">{fmt(salaryPaid)} тг</div></div>
       </div>
@@ -4528,7 +4542,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
         ) : (
           <div className="mt-3 space-y-3">
             <div className="grid grid-cols-2 gap-2">
-              <div className="bg-emerald-50 rounded-xl p-3"><div className="text-xs text-emerald-700">Отгружено</div><div className="text-lg font-bold text-emerald-800">{fmt(repKg)} кг</div><div className="text-xs text-gray-500">{fmt(repBags)} мешков</div></div>
+              <div className="bg-emerald-50 rounded-xl p-3"><div className="text-xs text-emerald-700">Отгружено</div><div className="text-lg font-bold text-emerald-800">{fmt(repKg)} кг</div><div className="text-xs text-gray-500">{fmt(repBags)} мешков</div>{repRetKg > 0 && <div className="text-[11px] text-violet-600">с учётом возвратов −{fmt(repRetKg)} кг</div>}</div>
               <div className="bg-amber-50 rounded-xl p-3"><div className="text-xs text-amber-700">Сумма</div><div className="text-lg font-bold text-amber-800">{fmt(Math.round(repRev))} тг</div><div className="text-xs text-gray-500">{repOrdersCount} заявок</div></div>
               <div className="bg-blue-50 rounded-xl p-3"><div className="text-xs text-blue-700">Средняя цена продаж</div><div className="text-lg font-bold text-blue-800">{fmt(Math.round(repAvgPrice))} тг/кг</div>{repMinPrice !== repMaxPrice && <div className="text-xs text-gray-500">от {fmt(repMinPrice)} до {fmt(repMaxPrice)} тг/кг</div>}</div>
               <div className="bg-purple-50 rounded-xl p-3"><div className="text-xs text-purple-700">Средние</div><div className="text-sm font-bold text-purple-800">~{fmt(repDays ? Math.round(repKg / repDays) : 0)} кг/день</div><div className="text-xs text-gray-500">{repDays} дн. с продажами · ~{fmt(repOrdersCount ? Math.round(repKg / repOrdersCount) : 0)} кг/заявка</div></div>
