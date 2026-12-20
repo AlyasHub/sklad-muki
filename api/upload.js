@@ -10,9 +10,12 @@ async function canPhoto(u, orderId) {
   if (!me) return false; // пользователя удалили в «Доступе»
   const role = me.role || u.role;
   if (role === "director" || role === "driver") return true;
-  if (role !== "brigadir" && role !== "citymanager") return false;
+  // «Свой набор разделов»: фото к заявке — если «Сегодня»/«Календарь» на «править»; города — как у менеджера (без городов — все)
+  const customOk = role === "custom" && ["today", "calendar"].some(t => ((me.access || {})[t]) === "edit");
+  if (role !== "brigadir" && role !== "citymanager" && !customOk) return false;
   const o = await dbGet("orders", orderId);
   if (!o) return false;
+  if (customOk && !(me.cities && me.cities.length)) return true;
   if (role === "brigadir") {
     const myDrv = me.driverId || u.driverId || "";
     if (!myDrv) return false;

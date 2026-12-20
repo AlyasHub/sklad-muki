@@ -59,6 +59,10 @@ logins, notes, changes, backups, crm, lab, kgd_clients, kgd_docs`.
 - `accountant` — заявки, клиенты, водители. `driver` — только свои доставки (отметка + фото).
 - `brigadir` — заявки своей бригады. `rep` (торгпред) — только свои клиенты, заявки, оплаты
   (чужое обезличено, без цен). `kgdmanager` / `kgdsenior` — отдельный модуль Караганды.
+- `custom` — «Свой набор разделов» (20.12.2026): в карточке `access {раздел: "view"|"edit"}` + `cities` (пусто = все).
+  Сервер: `CUSTOM_READ`/`CUSTOM_WRITE` (раздел → таблицы), `cleanAccess`; чтение — как `viewer` по таблицам отмеченных
+  разделов; запись — проверка `customWriteOk`, дальше по правилам `citymanager` (`customAsManager`). Касса/CRM — свои.
+  Новый раздел, который должен быть доступен этой роли, — добавь в `CUSTOM_SECTIONS` (App.jsx) и `CUSTOM_READ/WRITE` (data.js).
 
 Каждая роль строго ограничена в функциях `listFor / upsertFor / deleteFor` внутри `data.js`.
 Меняешь права или добавляешь поле — правь там же и **не отдавай наружу лишнего** (пароли,

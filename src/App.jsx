@@ -247,7 +247,18 @@ async function sha256(str) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
 }
-const ROLES = { director: "Администратор", viewer: "Директор", citymanager: "Менеджер города", accountant: "Бухгалтер", brigadir: "Бригадир", driver: "Водитель", rep: "Торговый представитель", kgdsenior: "Старший менеджер КГД", kgdmanager: "Младший менеджер КГД" };
+const ROLES = { director: "Администратор", viewer: "Директор", citymanager: "Менеджер города", accountant: "Бухгалтер", brigadir: "Бригадир", driver: "Водитель", rep: "Торговый представитель", kgdsenior: "Старший менеджер КГД", kgdmanager: "Младший менеджер КГД", custom: "Свой набор разделов" };
+// 🧩 «Свой набор разделов» (владелец 20.12.2026): админ сам отмечает человеку разделы — «смотреть» или «править».
+// Режимы у раздела: view — смотреть, edit — править. Касса и CRM — только свои (edit). Сервер проверяет то же (api/data.js).
+const CUSTOM_SECTIONS = [
+  ["today", ["view", "edit"]], ["calendar", ["view", "edit"]], ["stock", ["view", "edit"]], ["supply", ["view", "edit"]],
+  ["clients", ["view", "edit"]], ["debts", ["view", "edit"]], ["reports", ["view"]], ["invoice", ["view"]], ["contracts", ["view"]],
+  ["reactivate", ["view"]], ["drivers", ["view", "edit"]], ["expenses", ["view", "edit"]], ["cashbox", ["edit"]], ["lab", ["view", "edit"]],
+  ["karaganda", ["view", "edit"]], ["crm", ["edit"]],
+];
+const CUSTOM_MODE_LABEL = { view: "смотреть", edit: "править" };
+const CUSTOM_EDIT_LABEL = { cashbox: "своя касса", crm: "своя CRM" };
+const customTabs = rec => CUSTOM_SECTIONS.map(([t]) => t).filter(t => rec && rec.access && rec.access[t]);
 // Какие вкладки видит каждая роль
 const TABS_BY_ROLE = {
   director: ["today", "calendar", "stock", "lab", "revision", "clients", "crm", "reactivate", "reports", "debts", "contracts", "invoice", "supply", "karaganda", "kgdm", "drivers", "expenses", "cashbox", "cities", "access"],
@@ -5114,15 +5125,17 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
   const myCities = (meRec.cities && meRec.cities.length) ? meRec.cities : (meRec.city ? [meRec.city] : []);
   const roleOptions = isManager ? [["brigadir", ROLES.brigadir], ["driver", ROLES.driver], ["rep", ROLES.rep]] : Object.entries(ROLES);
   const cityChoices = cities.filter(c => c.kind !== "mill" && (!isManager || myCities.includes(c.id)));
-  const [form, setForm] = useState({ name: "", username: "", password: "", role: "accountant", driverId: "", foremanId: "", group_name: "", dev: false, cities: [], seeGroups: [] });
+  const [form, setForm] = useState({ name: "", username: "", password: "", role: "accountant", driverId: "", foremanId: "", group_name: "", dev: false, cities: [], seeGroups: [], access: {} });
+  // «Свой набор разделов»: краткая сводка прав для списка пользователей
+  const accessText = a => CUSTOM_SECTIONS.filter(([t]) => a && a[t]).map(([t]) => `${NAV_SHORT[t]}${a[t] === "edit" && !CUSTOM_EDIT_LABEL[t] ? " ✎" : ""}`).join(", ");
   // Карточки водителей/бригадиров (для зарплаты): бригадир создаётся сразу, водители привязываются к нему.
   const usedByOthers = new Set(users.filter(u => u.id !== editId && u.driverId).map(u => u.driverId));
   const brigadirCards = drivers.filter(d => d.salary_type === "brigadir");
   const freeBrigadirCards = brigadirCards.filter(d => !usedByOthers.has(d.id));
   const freeDriverCards = drivers.filter(d => (d.salary_type === "kg" || d.salary_type === "junior") && !usedByOthers.has(d.id) && (!form.foremanId || d.foremanId === form.foremanId));
 
-  const openNew = () => { setEditId(null); setForm({ name: "", username: "", password: "", role: isManager ? "rep" : "accountant", driverId: "", foremanId: "", group_name: "", dev: false, cities: [], seeGroups: [] }); setErr(""); setShowAdd(true); };
-  const openEdit = u => { setEditId(u.id); setForm({ name: u.name, username: u.username, password: "", role: u.role, driverId: u.driverId || "", foremanId: (drivers.find(d => d.id === u.driverId)?.foremanId) || "", group_name: u.group_name || "", dev: !!u.dev, cities: (u.cities && u.cities.length) ? u.cities : (u.city ? [u.city] : []), seeGroups: Array.isArray(u.seeGroups) ? u.seeGroups : [] }); setErr(""); setShowAdd(true); };
+  const openNew = () => { setEditId(null); setForm({ name: "", username: "", password: "", role: isManager ? "rep" : "accountant", driverId: "", foremanId: "", group_name: "", dev: false, cities: [], seeGroups: [], access: {} }); setErr(""); setShowAdd(true); };
+  const openEdit = u => { setEditId(u.id); setForm({ name: u.name, username: u.username, password: "", role: u.role, driverId: u.driverId || "", foremanId: (drivers.find(d => d.id === u.driverId)?.foremanId) || "", group_name: u.group_name || "", dev: !!u.dev, cities: (u.cities && u.cities.length) ? u.cities : (u.city ? [u.city] : []), seeGroups: Array.isArray(u.seeGroups) ? u.seeGroups : [], access: (u.access && typeof u.access === "object") ? u.access : {} }); setErr(""); setShowAdd(true); };
 
   const saveUser = async () => {
     setErr("");
@@ -5131,6 +5144,7 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
     const uname = form.username.trim().toLowerCase();
     if (users.some(u => u.id !== editId && (u.username || "").toLowerCase() === uname)) { setErr("Такой логин уже есть"); return; }
     if (multiCity && (form.role === "rep" || form.role === "citymanager") && !(form.cities || []).length) { setErr("Выбери хотя бы один город"); return; }
+    if (form.role === "custom" && !Object.keys(form.access || {}).length) { setErr("Отметь хотя бы один раздел"); return; }
     setSaving(true);
     try {
       const existing = users.find(u => u.id === editId);
@@ -5155,7 +5169,8 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
         role: form.role,
         driverId,
         group_name: form.role === "rep" ? form.group_name.trim() : "",
-        cities: ["rep", "citymanager", "viewer", "accountant"].includes(form.role) ? (form.cities || []) : [], // города доступа (галочки); пусто у наблюдателя/бухгалтера = все города
+        cities: ["rep", "citymanager", "viewer", "accountant", "custom"].includes(form.role) ? (form.cities || []) : [], // города доступа (галочки); пусто у наблюдателя/бухгалтера/своего набора = все города
+        ...(form.role === "custom" ? { access: form.access || {} } : {}), // «Свой набор разделов»: раздел → смотреть/править
         city: (form.role === "rep" || form.role === "citymanager") ? ((form.cities && form.cities[0]) || DEFAULT_CITY) : "", // первичный город (для обратной совместимости)
         seeGroups: form.role === "rep" ? (form.seeGroups || []) : [], // торгпред: чьих ещё клиентов видит ("_main" = наши, id торгпреда)
         dev: false, // разработчик назначается только по имени (Альяс) — флагом не задаётся
@@ -5175,7 +5190,7 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between"><h3 className="font-bold text-gray-800">Пользователи</h3><Btn onClick={openNew}>+ Добавить</Btn></div>
-      <p className="text-sm text-gray-500">Администратор — всё (создаёт заявки, вносит данные). Директор — видит всё (заявки, аналитику, отчёты, отгрузки, расходы), но НЕ может ничего менять или добавлять. Бухгалтер — просмотр календаря и отчётов с ценами/реквизитами для накладных. Водитель — видит только свои отгрузки (день, что, куда, объём), без цен.</p>
+      <p className="text-sm text-gray-500">Администратор — всё (создаёт заявки, вносит данные). Директор — видит всё (заявки, аналитику, отчёты, отгрузки, расходы), но НЕ может ничего менять или добавлять. Бухгалтер — просмотр календаря и отчётов с ценами/реквизитами для накладных. Водитель — видит только свои отгрузки (день, что, куда, объём), без цен. Свой набор разделов — сам отмечаешь, какие разделы человек видит и где может править.</p>
       {showAdd && (
         <Modal title={editId ? "Редактировать пользователя" : "Новый пользователь"} onClose={() => setShowAdd(false)}>
           <div className="space-y-3">
@@ -5193,8 +5208,30 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
               {brigadirCards.length === 0 && <p className="text-xs text-amber-600">Сначала создай бригадира — потом привяжешь к нему водителей. Или оставь «самостоятельный».</p>}
             </>)}
             {form.role === "rep" && <Inp label="Название группы клиентов" value={form.group_name} onChange={e => setForm({ ...form, group_name: e.target.value })} placeholder={`напр. Клиенты ${form.name || "торгпреда"}`} />}
-            {multiCity && ["rep", "citymanager", "viewer", "accountant"].includes(form.role) && (() => {
-              const optional = form.role === "viewer" || form.role === "accountant"; // наблюдателю/бухгалтеру город можно не задавать
+            {form.role === "custom" && (
+              <div>
+                <label className="block text-sm font-medium text-gray-600 mb-1">Разделы — что ему открыть</label>
+                <div className="space-y-1.5">
+                  {CUSTOM_SECTIONS.map(([t, modes]) => {
+                    const cur = (form.access || {})[t] || "";
+                    const setMode = m => setForm(f => { const a = { ...(f.access || {}) }; if (m) a[t] = m; else delete a[t]; return { ...f, access: a }; });
+                    return (
+                      <div key={t} className="flex items-center justify-between gap-2 border border-gray-100 rounded-xl px-3 py-1.5">
+                        <span className={`text-sm flex items-center gap-1.5 ${cur ? "text-gray-900 font-medium" : "text-gray-400"}`}><Icon name={NAV_ICON[t]} size={15} />{NAV_SHORT[t]}</span>
+                        <div className="flex gap-1 flex-shrink-0">
+                          {[["", "нет"], ...modes.map(m => [m, (m === "edit" && CUSTOM_EDIT_LABEL[t]) || CUSTOM_MODE_LABEL[m]])].map(([m, l]) => (
+                            <button type="button" key={m || "none"} onClick={() => setMode(m)} className={`px-2.5 py-1 rounded-full text-xs font-medium border transition ${cur === m ? (m === "edit" ? "bg-amber-500 text-white border-amber-500" : m === "view" ? "bg-sky-500 text-white border-sky-500" : "bg-gray-200 text-gray-700 border-gray-200") : "bg-white text-gray-500 border-gray-200"}`}>{l}</button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-xs text-gray-500 mt-1.5">«Смотреть» — видит раздел, но ничего не меняет. «Править» — может добавлять и менять (только в своих городах, если они отмечены ниже). Касса и CRM — только его собственные. Раздел «Доступ» (пользователи) этой роли не открыть.</p>
+              </div>
+            )}
+            {multiCity && ["rep", "citymanager", "viewer", "accountant", "custom"].includes(form.role) && (() => {
+              const optional = form.role === "viewer" || form.role === "accountant" || form.role === "custom"; // наблюдателю/бухгалтеру/своему набору город можно не задавать
               const cityOpts = optional ? cities.filter(c => !isManager || myCities.includes(c.id)) : cityChoices; // им доступна и мельница (Караганда)
               return (
                 <div>
@@ -5245,6 +5282,7 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
               <div>
                 <div className="font-medium text-gray-900">{u.name} <span className="text-xs text-gray-400">@{u.username}</span>{/^\s*(альяс|alyas)/i.test(u.name || "") && <span className="ml-1 align-middle text-[10px] font-bold text-white bg-violet-500 rounded px-1 py-0.5" title="Владелец сайта (разработчик)">р</span>}</div>
                 <div className="text-sm text-gray-500">{ROLES[u.role] || u.role}{linkedDriver ? ` · ${linkedDriver.name}` : ""}{u.id === currentUser.id ? " · это вы" : ""}</div>
+                {u.role === "custom" && <div className="text-xs text-gray-400 mt-0.5">{accessText(u.access) || "разделы не отмечены"}{(u.cities || []).length ? ` · ${(u.cities || []).map(c => cityName(notes, c)).join(", ")}` : ""}</div>}
                 {(() => {
                   if (!u.last_seen) return <div className="text-xs text-gray-400 mt-0.5">⚪ ещё не заходил(а)</div>;
                   const mins = Math.floor((Date.now() - Date.parse(u.last_seen)) / 60000);
@@ -9040,11 +9078,13 @@ export default function App() {
   }, []);
 
   // При входе переключить на первую доступную для роли вкладку
+  // «Свой набор разделов»: разделы берём из своей карточки (приходит с данными) — пересчитываем, когда она загрузилась/поменялась
+  const myAccessKey = user && user.role === "custom" ? JSON.stringify(((data.users || []).find(u => u.id === user.id) || {}).access || {}) : "";
   useEffect(() => {
     if (!user) return;
-    const allowed = TABS_BY_ROLE[user.role] || [];
+    const allowed = user.role === "custom" ? customTabs({ access: JSON.parse(myAccessKey || "{}") }) : (TABS_BY_ROLE[user.role] || []);
     if (!allowed.includes(tab)) setTab(allowed[0] || "calendar");
-  }, [user]);
+  }, [user, myAccessKey]);
 
   // 🏭 Мельница (Караганда): у неё нет клиентов/заявок/WhatsApp — это склад-источник.
   // Если владелец выбрал город-мельницу, а открыт клиентский раздел — переносим на «Склад» (отправки по городам).
@@ -9078,19 +9118,24 @@ export default function App() {
   const myRecord = (data.users || []).find(u => u.id === user.id) || {};
   const isDev = isDirector && /^\s*(альяс|alyas)/i.test(user.name || ""); // «Ревизия» и метка разработчика — только у владельца (Альяс), зашито по имени; галочкой не назначается
   // Касса торгпреду/менеджеру показывается только если владелец её завёл (hasKassa). Директору/просмотру — всегда.
-  const canSeeKassa = isDirector || user.role === "viewer" || !!myRecord.hasKassa;
-  const allowedTabs = (TABS_BY_ROLE[user.role] || []).filter(id => (id !== "revision" || isDev || isCityMgr) && (id !== "cashbox" || canSeeKassa));
+  // 🧩 «Свой набор разделов»: вкладки — отмеченные админом; править — где отмечено «править» (сервер проверяет то же)
+  const isCustom = user.role === "custom";
+  const canE = t => isCustom && ((myRecord.access || {})[t] === "edit");
+  const asRole = t => (canE(t) ? "citymanager" : user.role); // правит — экран ведёт себя как у менеджера города (сервер правит по тем же правилам)
+  const canSeeKassa = isDirector || user.role === "viewer" || !!myRecord.hasKassa || isCustom;
+  const allowedTabs = (isCustom ? customTabs(myRecord) : (TABS_BY_ROLE[user.role] || [])).filter(id => (id !== "revision" || isDev || isCityMgr) && (id !== "cashbox" || canSeeKassa));
   // 🏙 Мультигород: владелец переключает все города; менеджер — только свои (галочки в карточке).
   const cityList = citiesOf(data.notes);
   const myCities = (myRecord.cities && myRecord.cities.length) ? myRecord.cities : (myRecord.city ? [myRecord.city] : []);
   const availableCities = isDirector ? cityList
-    : user.role === "viewer" ? (myCities.length ? cityList.filter(c => myCities.includes(c.id)) : cityList) // наблюдателю с городами — только они; без городов — все
+    : (user.role === "viewer" || isCustom) ? (myCities.length ? cityList.filter(c => myCities.includes(c.id)) : cityList) // наблюдателю/своему набору с городами — только они; без городов — все
     : isCityMgr ? cityList.filter(c => myCities.includes(c.id))
     : [];
   const showCityBar = availableCities.length > 1;
-  const curCity = showCityBar ? city : (isCityMgr ? (myCities[0] || DEFAULT_CITY) : "all"); // менеджер с 1 городом — его; торгпред/остальные — без фильтра
+  const oneCity = isCityMgr || (isCustom && myCities.length > 0); // привязан к своим городам
+  const curCity = showCityBar ? city : (oneCity ? (myCities[0] || DEFAULT_CITY) : "all"); // менеджер с 1 городом — его; торгпред/остальные — без фильтра
   // Город роли: торгпред/менеджер — их город (выбранный или первый), водитель/бригадир — из карточки; остальные — по умолчанию.
-  const roleCity = (isRep || isCityMgr) ? (curCity !== "all" ? curCity : (myCities[0] || DEFAULT_CITY))
+  const roleCity = (isRep || oneCity) ? (curCity !== "all" ? curCity : (myCities[0] || DEFAULT_CITY))
     : (user.role === "driver" || user.role === "brigadir") ? ((data.drivers || []).find(d => d.id === user.driverId)?.city || DEFAULT_CITY)
     : DEFAULT_CITY;
   const activeCity = curCity === "all" ? roleCity : curCity; // конкретный город для новых записей и назначения
@@ -9117,7 +9162,7 @@ export default function App() {
   const isMillCity = curCity !== "all" && (cityList.find(c => c.id === activeCity)?.kind === "mill");
   const navTabs = isMillCity ? allowedTabs.filter(id => MILL_TABS.includes(id)) : allowedTabs;
   // Нижняя панель: основные разделы для роли (что есть в доступе), остальное — под «Ещё»
-  const primaryNav = (PRIMARY_NAV[user.role] || []).filter(id => navTabs.includes(id));
+  const primaryNav = (PRIMARY_NAV[user.role] || navTabs.slice(0, navTabs.length <= 5 ? 5 : 4)).filter(id => navTabs.includes(id));
   const moreNav = navTabs.filter(id => !primaryNav.includes(id));
   // Считаем новые ЗАЯВКИ (по клиенту+дате), а не отдельные позиции
   const newOrders = new Set(data.orders.filter(o => o.status === "новая").map(o => dropKey(o) + "|" + o.date)).size;
@@ -9176,23 +9221,23 @@ export default function App() {
       <div className={`max-w-2xl mx-auto px-4 py-5 pb-28 ${warming && !offline ? "pointer-events-none select-none opacity-80" : ""}`} aria-busy={warming || undefined}>
         {allowedTabs.includes(tab) && (
           <>
-            {tab === "today" && <TodayTab orders={view.orders} clients={view.clients} drivers={data.drivers} stock={data.stock} notes={data.notes} me={user.name} role={user.role} reload={reload} applyLocal={applyLocal} driverFilter={user.role === "driver" ? (user.driverId || "") : null} canEdit={isDirector || isRep || isCityMgr} openSignal={openOrderSignal} activeCity={activeCity} />}
-            {tab === "calendar" && <CalendarTab orders={view.orders} drivers={data.drivers} clients={view.clients} stock={calStock} notes={data.notes} payments={view.payments} reload={reload} applyLocal={applyLocal} canEdit={isDirector || isRep || isCityMgr} showPrices={user.role !== "driver" && user.role !== "brigadir"} driverFilter={user.role === "driver" ? (user.driverId || "") : null} driverMode={user.role === "driver"} foremanMode={user.role === "brigadir"} serverStock={isRep} activeCity={activeCity} canRate={isDirector || isCityMgr} />}
+            {tab === "today" && <TodayTab orders={view.orders} clients={view.clients} drivers={data.drivers} stock={data.stock} notes={data.notes} me={user.name} role={asRole("today")} reload={reload} applyLocal={applyLocal} driverFilter={user.role === "driver" ? (user.driverId || "") : null} canEdit={isDirector || isRep || isCityMgr || canE("today")} openSignal={openOrderSignal} activeCity={activeCity} />}
+            {tab === "calendar" && <CalendarTab orders={view.orders} drivers={data.drivers} clients={view.clients} stock={calStock} notes={data.notes} payments={view.payments} reload={reload} applyLocal={applyLocal} canEdit={isDirector || isRep || isCityMgr || canE("calendar")} showPrices={user.role !== "driver" && user.role !== "brigadir"} driverFilter={user.role === "driver" ? (user.driverId || "") : null} driverMode={user.role === "driver"} foremanMode={user.role === "brigadir"} serverStock={isRep} activeCity={activeCity} canRate={isDirector || isCityMgr || canE("calendar")} />}
             {tab === "mysalary" && <MySalaryTab drivers={data.drivers} orders={data.orders} notes={data.notes} myDriverId={user.driverId || ""} />}
-            {tab === "stock" && <div className="space-y-4">{canCity && <WarehouseSettings notes={data.notes} reload={reload} city={activeCity} multiCity={multiCity} cityLabel={cityName(data.notes, activeCity)} />}<StockTab stock={stockView} orders={stockOrdersView} trucks={data.trucks} expenses={data.expenses} reload={reload} canEdit={canCity} activeCity={activeCity} curCity={isRep ? activeCity : curCity /* у торгпреда нет переключателя городов — сразу склад его города, а не сводка «выбери город» */} notes={data.notes} multiCity={multiCity} allStock={data.stock} allOrderIds={allOrderIdSet} cities={cityList} /></div>}
-            {tab === "lab" && <LabTab lab={data.lab} reload={reload} canEdit={isDirector || isCityMgr} activeCity={activeCity} multiCity={multiCity} curCity={curCity} />}
+            {tab === "stock" && <div className="space-y-4">{(canCity || canE("stock")) && <WarehouseSettings notes={data.notes} reload={reload} city={activeCity} multiCity={multiCity} cityLabel={cityName(data.notes, activeCity)} />}<StockTab stock={stockView} orders={stockOrdersView} trucks={data.trucks} expenses={data.expenses} reload={reload} canEdit={canCity || canE("stock")} activeCity={activeCity} curCity={isRep ? activeCity : curCity /* у торгпреда нет переключателя городов — сразу склад его города, а не сводка «выбери город» */} notes={data.notes} multiCity={multiCity} allStock={data.stock} allOrderIds={allOrderIdSet} cities={cityList} /></div>}
+            {tab === "lab" && <LabTab lab={data.lab} reload={reload} canEdit={isDirector || isCityMgr || canE("lab")}activeCity={activeCity} multiCity={multiCity} curCity={curCity} />}
             {tab === "revision" && (isDev || isCityMgr) && <RevisionTab stock={stockView} notes={data.notes} reload={reload} applyLocal={applyLocal} activeCity={activeCity} multiCity={multiCity} />}
-            {tab === "supply" && <TrucksTab trucks={data.trucks} orders={data.orders} stock={data.stock} reload={reload} canEdit={canCity} cities={cityList} notes={data.notes} multiCity={multiCity} activeCity={activeCity} curCity={curCity} toCities={isCityMgr ? cityList.filter(c => c.kind !== "mill" && myCities.includes(c.id)) : null} fromCities={isCityMgr ? cityList.filter(c => c.kind === "mill" || myCities.includes(c.id)) : null} />}
-            {tab === "karaganda" && <KaragandaTab orders={view.orders} clients={view.clients} reload={reload} canEdit={isDirector || isCityMgr} />}
+            {tab === "supply" && <TrucksTab trucks={data.trucks} orders={data.orders} stock={data.stock} reload={reload} canEdit={canCity || canE("supply")} cities={cityList} notes={data.notes} multiCity={multiCity} activeCity={activeCity} curCity={curCity} toCities={oneCity ? cityList.filter(c => c.kind !== "mill" && myCities.includes(c.id)) : null} fromCities={oneCity ? cityList.filter(c => c.kind === "mill" || myCities.includes(c.id)) : null} />}
+            {tab === "karaganda" && <KaragandaTab orders={view.orders} clients={view.clients} reload={reload} canEdit={isDirector || isCityMgr || canE("karaganda")} />}
             {tab === "kgdm" && <KgdManagersTab kgdClients={data.kgd_clients} kgdDocs={data.kgd_docs} reload={reload} canManage={isDirector || user.role === "kgdmanager" || user.role === "kgdsenior"} isSenior={isDirector || user.role === "kgdsenior"} me={user.name} />}
-            {tab === "debts" && <DebtsTab onOpenClient={openClientHistory} orders={view.orders} clients={view.clients} payments={view.payments} users={data.users} notes={data.notes} reload={reload} canEdit={isDirector || isRep || isCityMgr} isDirector={isDirector} canOsv={isDirector || isCityMgr} />}
+            {tab === "debts" && <DebtsTab onOpenClient={openClientHistory} orders={view.orders} clients={view.clients} payments={view.payments} users={data.users} notes={data.notes} reload={reload} canEdit={isDirector || isRep || isCityMgr || canE("debts")} isDirector={isDirector} canOsv={isDirector || isCityMgr} />}
             {tab === "contracts" && <ContractsTab clients={view.clients} />}
             {tab === "invoice" && <SoftInvoiceTab clients={view.clients} orders={view.orders} />}
             {tab === "reactivate" && <ReactivateTab clients={view.clients} orders={view.orders} />}
-            {tab === "clients" && <ClientsTab focus={clientFocus} clients={view.clients} orders={view.orders} payments={view.payments} users={data.users} notes={data.notes} role={user.role} myUid={user.id} reload={reload} canEdit={isDirector || isRep || isCityMgr} cities={cityList} activeCity={activeCity} />}
+            {tab === "clients" && <ClientsTab focus={clientFocus} clients={view.clients} orders={view.orders} payments={view.payments} users={data.users} notes={data.notes} role={asRole("clients")} myUid={user.id} reload={reload} canEdit={isDirector || isRep || isCityMgr || canE("clients")} cities={cityList} activeCity={activeCity} />}
             {tab === "crm" && <CrmTab crm={data.crm} clients={data.clients} reload={reload} activeCity={activeCity} multiCity={multiCity} curCity={curCity} />}
-            {tab === "drivers" && <DriversTab drivers={data.drivers} orders={data.orders} expenses={data.expenses} users={data.users} reload={reload} canEdit={canCity} cities={cityList} activeCity={activeCity} multiCity={multiCity} notes={data.notes} />}
-            {tab === "expenses" && <ExpensesTab expenses={data.expenses} reload={reload} openSignal={openExpenseSignal} canEdit={canCity} cities={cityList} activeCity={activeCity} multiCity={multiCity} curCity={curCity} notes={data.notes} isDirector={isDirector} />}
+            {tab === "drivers" && <DriversTab drivers={data.drivers} orders={data.orders} expenses={data.expenses} users={data.users} reload={reload} canEdit={canCity || canE("drivers")} cities={cityList} activeCity={activeCity} multiCity={multiCity} notes={data.notes} />}
+            {tab === "expenses" && <ExpensesTab expenses={data.expenses} reload={reload} openSignal={openExpenseSignal} canEdit={canCity || canE("expenses")}cities={cityList} activeCity={activeCity} multiCity={multiCity} curCity={curCity} notes={data.notes} isDirector={isDirector} />}
             {tab === "cashbox" && <CashboxTab cashbox={data.cashbox} users={data.users} notes={data.notes} me={user} myRecord={myRecord} isOwner={isDirector || user.role === "viewer" || isCityMgr} fullOwner={isDirector || user.role === "viewer"} canEdit={user.role !== "viewer"} reload={reload} activeCity={activeCity} multiCity={multiCity} curCity={curCity} />}
             {/* Отчёты: селектор городов внутри (Все / выбранные). Данные передаём глобально, ReportsTab фильтрует по выбору. */}
             {tab === "reports" && <ReportsTab orders={data.orders} drivers={data.drivers} stock={data.stock} expenses={data.expenses} payments={data.payments} clients={data.clients} users={data.users} role={user.role} reload={reload} canEdit={canCity} cities={availableCities} notes={data.notes} curCity={curCity} />}
@@ -9202,7 +9247,7 @@ export default function App() {
         )}
       </div>
 
-      {(isDirector || isRep || isCityMgr) && !(warming && !offline) && (
+      {(isDirector || isRep || isCityMgr || canE("today")) && !(warming && !offline) && (
         <>
           {fabOpen && (
             <div className="fixed inset-0 z-40" onClick={() => setFabOpen(false)} style={{ background: "rgba(0,0,0,0.35)" }}>

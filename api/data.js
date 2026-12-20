@@ -138,6 +138,7 @@ export default async function handler(req, res) {
     u.city = me.city || "";
     u.cities = (me.cities && me.cities.length) ? me.cities : (me.city ? [me.city] : []);
     u.seeGroups = Array.isArray(me.seeGroups) ? me.seeGroups : []; // торгпред: чьих ещё клиентов видит ("_main" = наши, или id торгпредов)
+    u.access = u.role === "custom" ? cleanAccess(me.access) : {}; // «Свой набор разделов»: какие разделы смотреть/править
     // Последняя активность + журнал заходов.
     // ВАЖНО: пишем с await — Vercel замораживает функцию после ответа, и «фоновые» записи погибают.
     // «Заход» в журнал пишем РАЗ В ДЕНЬ на человека (по календарю Астаны, UTC+5) — иначе журнал
@@ -205,7 +206,8 @@ export default async function handler(req, res) {
     // 🧾 История действий в «Долгах»: админ/просмотр — всё (просмотр с городами — свои города),
     // менеджер — свои города, торгпред — только по своим (и открытым ему) клиентам.
     if (op === "activity") {
-      if (!["director", "viewer", "citymanager", "rep"].includes(u.role)) return res.status(403).json({ error: "Нет доступа" });
+      const customDebts = u.role === "custom" && (u.access.debts || u.access.clients);
+      if (!["director", "viewer", "citymanager", "rep"].includes(u.role) && !customDebts) return res.status(403).json({ error: "Нет доступа" });
       // day = "YYYY-MM-DD" — все действия за этот день (по времени Астаны, UTC+5); без дня — последние
       const day = /^\d{4}-\d{2}-\d{2}$/.test(String((req.body || {}).day || "")) ? req.body.day : "";
       // 1000 — потолок одного запроса Supabase; торгпред/менеджер потом видят только своё, поэтому берём с запасом
@@ -217,7 +219,7 @@ export default async function handler(req, res) {
       let rows = [];
       try { rows = (await dbSelect("changes", q)).map(r => r.data); } catch { return res.status(200).json({ rows: [] }); }
       const myC = (u.cities && u.cities.length) ? u.cities : null;
-      if (u.role === "citymanager" || (u.role === "viewer" && myC)) { const cs = myC || [u.city || "astana"]; rows = rows.filter(r => cs.includes(r.city || "astana")); }
+      if (u.role === "citymanager" || ((u.role === "viewer" || u.role === "custom") && myC)) { const cs = myC || [u.city || "astana"]; rows = rows.filter(r => cs.includes(r.city || "astana")); }
       if (u.role === "rep") { const ids = new Set((await repVisibleClients(u)).map(c => c.id)); rows = rows.filter(r => r.clientId && ids.has(r.clientId)); }
       return res.status(200).json({ rows: day ? rows : rows.slice(0, 300) });
     }
@@ -419,7 +421,68 @@ async function repSeesClient(u, cli) {
   return !!owner && owner.role === "rep";
 }
 
+// 🧩 «Свой набор разделов» (роль custom, владелец 20.12.2026): админ отмечает пользователю разделы — «смотреть» или «править».
+// Читает он только таблицы отмеченных разделов (как «Директор»-просмотр, в своих городах; без городов — все). Править —
+// только таблицы разделов с «править», дальше по правилам менеджера города (его города; без городов — все). Пользователей,
+// города, ревизию, журнал входов и модуль КГД этой ролью не открыть. Касса и CRM — только свои.
+const CUSTOM_READ = {
+  today: ["orders", "clients", "drivers", "stock", "payments"], calendar: ["orders", "clients", "drivers", "stock", "payments"],
+  stock: ["stock", "orders", "trucks", "expenses", "clients"], supply: ["trucks", "orders", "stock"],
+  clients: ["clients", "orders", "payments"], debts: ["orders", "clients", "payments"],
+  reports: ["orders", "drivers", "stock", "expenses", "payments", "clients"], invoice: ["clients", "orders"],
+  contracts: ["clients"], reactivate: ["clients", "orders"], drivers: ["drivers", "orders", "expenses"],
+  expenses: ["expenses"], cashbox: ["cashbox"], lab: ["lab"], karaganda: ["orders", "clients"], crm: ["crm", "clients"],
+};
+const CUSTOM_WRITE = {
+  today: ["orders"], calendar: ["orders"], stock: ["stock"], supply: ["trucks"], clients: ["clients", "payments"],
+  debts: ["payments"], drivers: ["drivers"], expenses: ["expenses"], cashbox: ["cashbox"], lab: ["lab"], karaganda: ["orders"], crm: ["crm"],
+};
+const CUSTOM_ONLY_EDIT = new Set(["cashbox", "crm"]); // своя касса / своя CRM — «смотреть» у них не бывает
+// Права из карточки: только известные разделы; «править» — только там, где правка есть
+function cleanAccess(a) {
+  const out = {};
+  if (!a || typeof a !== "object") return out;
+  for (const [t, m] of Object.entries(a)) {
+    if (!CUSTOM_READ[t]) continue;
+    if (m === "edit" && CUSTOM_WRITE[t]) out[t] = "edit";
+    else if ((m === "view" || m === "edit") && !CUSTOM_ONLY_EDIT.has(t)) out[t] = "view";
+  }
+  return out;
+}
+const customEdit = (u, t) => (u.access || {})[t] === "edit";
+function customWriteOk(u, table, id) {
+  const acc = u.access || {};
+  if (table === "notes") { // заметки по городу: общие и задания бригадиру — «Сегодня»/«Календарь», адрес склада — «Склад», праздники — «Зарплата»
+    const s = String(id || "");
+    if (/^(shared|brigadir)_/.test(s)) return customEdit(u, "today") || customEdit(u, "calendar");
+    if (/^warehouse(_|$)/.test(s)) return customEdit(u, "stock");
+    if (/^ratedays_/.test(s)) return customEdit(u, "drivers");
+    return false;
+  }
+  return Object.keys(acc).some(t => acc[t] === "edit" && (CUSTOM_WRITE[t] || []).includes(table));
+}
+// Правка идёт по правилам менеджера города: его города, а без городов — все города (из справочника)
+async function customAsManager(u) {
+  let cities = (u.cities && u.cities.length) ? u.cities : null;
+  if (!cities) { const cdoc = await dbGet("notes", "cities").catch(() => null); cities = [...new Set(["astana", ...(((cdoc && cdoc.items) || []).map(c => c.id).filter(Boolean))])]; }
+  return { ...u, role: "citymanager", cities, customRole: true };
+}
+
 async function listFor(u, table) {
+  if (u.role === "custom") {
+    const acc = u.access || {};
+    const need = new Set(["notes", "users"]); // справочник городов/адрес склада и своя карточка — нужны всегда
+    for (const t of Object.keys(acc)) (CUSTOM_READ[t] || []).forEach(x => need.add(x));
+    if (!need.has(table)) return [];
+    if (table === "users") return (await dbList("users")).map(x => x.id === u.uid ? (({ passhash, ...r }) => r)(x)
+      : { id: x.id, name: x.name, role: x.role, group_name: x.group_name || "", driverId: x.driverId || "", _v: x._v }); // чужие — только имя/роль (без паролей, городов, касс)
+    if (table === "crm") return (await dbList("crm")).filter(x => x.ownerId === u.uid); // своя CRM
+    if (table === "cashbox") return (await dbList("cashbox")).filter(x => x.userId === u.uid); // своя касса
+    const rows = await listFor({ ...u, role: "viewer" }, table); // остальное — как у «Директора»-просмотра, с его городами
+    // водители нужны «Календарю»/«Отчётам» по именам — ставки зарплаты только тому, у кого раздел «Зарплата»
+    if (table === "drivers" && !acc.drivers) return rows.map(({ rate_per_kg, load_rate_per_kg, base_salary, base_included_t, tier1_to_t, tier1_rate, tier2_rate, ...d }) => d);
+    return rows;
+  }
   if (u.role === "director") {
     if (table === "users") return (await dbList("users")).map(({ passhash, ...rest }) => rest); // не отдаём хэши в браузер
     if (table === "logins") return (await dbSelect("logins", "select=data&order=id.desc&limit=200")).map(r => r.data); // только последние 200 (по id ≈ по времени) — не тянем весь журнал
@@ -619,9 +682,14 @@ async function upsertFor(u, table, item) {
   if (table === "payments") item = cleanReturn(item); // возврат муки: проверка и сумма = мешки × вес × цена
   // приход по возврату клиента (rtn_) пишет только сервер вместе с записью возврата — отдельно его не правим
   if (table === "stock" && String(item.id).startsWith("rtn_")) throw new Error("Это возврат муки от клиента — правится в карточке клиента");
+  if (u.role === "custom") { // «Свой набор разделов»: только таблицы разделов с «править», дальше — как менеджер города
+    if (!customWriteOk(u, table, item.id)) throw new Error("Нет прав на изменение в этом разделе");
+    return upsertFor(await customAsManager(u), table, item);
+  }
   if (u.role === "director") {
     const existing = await dbGet(table, item.id); // точечно по id, не грузим всю таблицу
     if (table === "users" && !item.passhash) item = { ...item, passhash: existing?.passhash }; // без нового пароля — старый хэш
+    if (table === "users") item = item.role === "custom" ? { ...item, access: cleanAccess(item.access) } : { ...item, access: undefined }; // разделы — только у «Своего набора»
     // Авторство: проставляем «кто добавил» только на новой записи; у существующей сохраняем оригинального автора
     if (existing?.created_by_name) {
       item = { ...item, created_by: existing.created_by, created_by_name: existing.created_by_name, created_at: existing.created_at };
@@ -1011,6 +1079,10 @@ async function syncTruckStock(u, existing, item, { restoring = false } = {}) {
 async function deleteFor(u, table, id) {
   // приход по возврату клиента (rtn_) уходит только вместе с самим возвратом (иначе долг уменьшен, а мешков нет)
   if (table === "stock" && String(id).startsWith("rtn_")) throw new Error("Это возврат муки от клиента — убери его в карточке клиента");
+  if (u.role === "custom") { // «Свой набор разделов»: удаляет только в разделах с «править», по правилам менеджера города
+    if (!customWriteOk(u, table, id)) throw new Error("Нет прав на удаление в этом разделе");
+    return deleteFor(await customAsManager(u), table, id);
+  }
   if ((u.role === "kgdmanager" || u.role === "kgdsenior") && table === "kgd_clients") {
     const ex = await dbGet("kgd_clients", id);
     if (ex) await logChange(u, "delete", "kgd_clients", ex);
