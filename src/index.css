@@ -17,6 +17,11 @@ html, body { overflow-x: hidden; width: 100%; max-width: 100%; }
 /* Ничто внутри не шире экрана (ловит редкие широкие блоки/строки) */
 img, table, pre, video, iframe { max-width: 100%; }
 
+/* 📊 Цвета графиков «Отчётов» (ReportCharts.jsx). 1–4: ДАРАД и ДАЛА НАН, высший темнее первого; 5 — отруби; x — другое.
+   Подобраны проверкой на различимость (в т.ч. при дальтонизме) отдельно для светлой и тёмной темы — на глаз не менять. */
+:root { --viz-1: #A5370A; --viz-2: #EE8A55; --viz-3: #1757AC; --viz-4: #4D9BE8; --viz-5: #00A583; --viz-x: #A8A29B; --viz-bar: #C2410C; --viz-exp: #78716A; --viz-debt: #DC3C3D; --viz-grid: #EFEDEA; --viz-axis: #D6D3CE; }
+html.dark { --viz-1: #B84612; --viz-2: #E08252; --viz-3: #2C6CBA; --viz-4: #5FA0E4; --viz-5: #0FA58A; --viz-x: #837C73; --viz-bar: #D9622F; --viz-exp: #A8A29B; --viz-debt: #E05A5A; --viz-grid: #38322B; --viz-axis: #57504A; }
+
 /* 🌙 Тёмная тема — централизованно переопределяем нейтральные утилиты Tailwind под html.dark.
    Акцентные цвета (глина/зелёный/красный и т.п.) не трогаем — они остаются. */
 html.dark { color-scheme: dark; }

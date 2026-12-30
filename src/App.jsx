@@ -3,6 +3,8 @@ import { downloadClientsReport, loadExcelJS, downloadXlsx, downloadXlsxBook } fr
 import { debtAt, reconId, clientCheckpoints, checkpointDrift, saveCheckpoints, resyncCheckpoints, recentMonths, monthFirst, nextMonthFirst, monthLast, monthLabel } from "./recon.js"; // сверки долга по месяцам
 import { dayAfter, osvLines, osvTotalCheck, osvByClient, sheetsToText } from "./osv.js"; // оборотно-сальдовая ведомость → сверки
 import { syncState, mergeLoad } from "./sync.js"; // частичное обновление данных раз в минуту
+import ReportCharts from "./ReportCharts.jsx"; // графики «Отчётов»
+import { periodRange, prevRange, inRange, rangeText, deltaOf, addDays, addMonths } from "./reportMath.js"; // расчёты для графиков и «к прошлому периоду»
 
 // Копия данных на телефоне (мгновенный вход и работа без сети) — своя у каждого человека: другой вход на этом
 // телефоне чужую копию не увидит; при выходе и окончании сессии копия стирается. Ключ новый: старая копия
@@ -4130,9 +4132,10 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
   const now = new Date();
   const filterFn = o => {
     const d = new Date(o.date);
-    if (period === "week") { const w = new Date(now); w.setDate(w.getDate() - 7); return d >= w; }
+    // 7 дней и 3 месяца — по датам, а не по часам: раньше с 0 до 5 утра попадал лишний день (он же — в «прошлом периоде»)
+    if (period === "week") return o.date >= addDays(TODAY(), -6);
     if (period === "month") return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-    if (period === "3month") { const m = new Date(now); m.setMonth(m.getMonth() - 3); return d >= m; }
+    if (period === "3month") return o.date >= addDays(addMonths(TODAY(), -3), 1);
     if (period === "custom") return o.date >= from && o.date <= to; // сравнение строк YYYY-MM-DD работает для диапазона
     return true;
   };
@@ -4326,6 +4329,24 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
     } catch (e) { alert("⚠️ " + ((e && e.message) || e)); }
     setXlBusy(false);
   };
+  // 📊 Графики и сравнение с прошлым периодом. Прошлый период считаем так же, как текущий: отгрузки минус возвраты.
+  const chartRange = periodRange(period, { today: TODAY(), from, to, dates: delivered.map(o => o.date) });
+  const firstDate = orders.reduce((m, o) => (o.date && (!m || o.date < m) ? o.date : m), "");
+  const prevR0 = prevRange(period, { today: TODAY(), from, to });
+  const prevR = prevR0 && firstDate && firstDate <= prevR0.start ? prevR0 : null; // учёт начался позже — сравнение было бы нечестным
+  const prevRows = prevR ? [...allDelivered.filter(o => inRange(o.date, prevR)), ...(payments || []).filter(p => p.ret && inRange(p.date, prevR)).map(retAsOrder)] : [];
+  const prevKg = prevRows.reduce((s, o) => s + o.bags * o.bag_kg, 0), prevRev = prevRows.reduce((s, o) => s + o.bags * o.bag_kg * (o.price_per_kg || 0), 0);
+  const prevOrders = new Set(prevRows.filter(o => !o.isRet).map(o => (o.clientId || "nm:" + (o.clientName || "")) + "|" + o.date)).size;
+  const deltaLine = (cur, prev) => { const d = deltaOf(cur, prev); return d && <div className={`text-xs font-semibold mt-0.5 ${d.flat ? "text-gray-500" : d.up ? "text-emerald-700" : "text-red-600"}`}>{d.flat ? "" : d.up ? "▲ " : "▼ "}{d.text}</div>; };
+  const mixAgg = {};
+  delivered.forEach(o => { const k = prodName(o), kg = o.bags * o.bag_kg; const a = mixAgg[k] = mixAgg[k] || { kg: 0, rev: 0 }; a.kg += kg; a.rev += kg * (o.price_per_kg || 0); });
+  const charts = delivered.length > 0 && (
+    <ReportCharts Icon={Icon} rows={delivered} range={chartRange} today={TODAY()} mix={mixAgg}
+      clients={repMode ? null : Object.entries(bc).map(([name, v]) => ({ name, kg: v.kg, rev: v.revenue }))}
+      cities={showCitySel ? cityStats.filter(c => scopedIds.includes(c.id)) : null}
+      money={repMode ? null : { rev: totalRev, exp: expTotal, cats: Object.entries(expByCat).map(([name, v]) => ({ name, v })) }}
+      debts={repMode ? null : debtList.map(([name, v]) => ({ name, v }))} />
+  );
   const excelCard = (
     <div className="bg-white border border-gray-100 rounded-2xl p-4 space-y-3">
       <button onClick={() => setXlOpen(o => !o)} className="w-full flex items-center justify-between text-left">
@@ -4381,6 +4402,7 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
         <h3 className="font-display font-semibold text-gray-800 flex items-center gap-1.5"><Icon name="chart" size={18} />Моя аналитика</h3>
         {periodPicker}
         {excelCard}
+        {charts}
         <RepAnalytics delivered={delivered} allMine={orders} payments={payments} />
       </div>
     );
@@ -4391,11 +4413,13 @@ function ReportsTab({ orders: ordersProp, drivers, stock = [], expenses: expense
       {periodPicker}
       {excelCard}
       <div className="grid grid-cols-2 gap-3">
-        <div className="bg-gradient-to-br from-emerald-50 to-green-100 rounded-2xl p-4"><div className="text-xs text-emerald-700 font-medium">Отгружено</div><div className="text-2xl font-bold text-emerald-800">{fmt(totalKg)} кг</div>{retKg > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(retKg)} кг</div>}</div>
-        <div className="bg-gradient-to-br from-amber-50 to-orange-100 rounded-2xl p-4"><div className="text-xs text-amber-700 font-medium">Сумма отгрузок</div><div className="text-2xl font-bold text-amber-800">{fmt(totalRev)} тг</div>{retRev > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(Math.round(retRev))} тг</div>}</div>
-        <div className="bg-gradient-to-br from-blue-50 to-blue-100 rounded-2xl p-4"><div className="text-xs text-blue-700 font-medium">Заявок</div><div className="text-2xl font-bold text-blue-800">{ordersCount}</div></div>
+        <div className="bg-gradient-to-br from-emerald-50 to-green-100 rounded-2xl p-4"><div className="text-xs text-emerald-700 font-medium">Отгружено</div><div className="text-2xl font-bold text-emerald-800">{fmt(totalKg)} кг</div>{retKg > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(retKg)} кг</div>}{deltaLine(totalKg, prevKg)}</div>
+        <div className="bg-gradient-to-br from-amber-50 to-orange-100 rounded-2xl p-4"><div className="text-xs text-amber-700 font-medium">Сумма отгрузок</div><div className="text-2xl font-bold text-amber-800">{fmt(totalRev)} тг</div>{retRev > 0 && <div className="text-[11px] text-violet-600 mt-0.5">с учётом возвратов −{fmt(Math.round(retRev))} тг</div>}{deltaLine(totalRev, prevRev)}</div>
+        <div className="bg-gradient-to-br from-blue-50 to-blue-100 rounded-2xl p-4"><div className="text-xs text-blue-700 font-medium">Заявок</div><div className="text-2xl font-bold text-blue-800">{ordersCount}</div>{deltaLine(ordersCount, prevOrders)}</div>
         <div className="bg-gradient-to-br from-purple-50 to-purple-100 rounded-2xl p-4"><div className="text-xs text-purple-700 font-medium">Зарплаты (выплачено)</div><div className="text-2xl font-bold text-purple-800">{fmt(salaryPaid)} тг</div></div>
+        {prevKg > 0 && <div className="col-span-2 -mt-1 text-xs text-gray-500">▲▼ — по сравнению с прошлым периодом: {rangeText(prevR.start, prevR.end)}</div>}
       </div>
+      {charts}
 
       {pl.length > 0 && totalKg > 0 && (
         <div className="bg-gradient-to-br from-indigo-50 to-blue-50 border border-indigo-100 rounded-2xl p-4">
