@@ -5531,8 +5531,9 @@ function CashboxTab({ cashbox = [], users = [], notes = [], me = {}, myRecord = 
   // детерминированно, чтобы касса не «прыгала» между директорами при разном порядке загрузки.
   const legacyOwnerId = (users.filter(u => u.role === "director").sort((a, b) => String(a.id).localeCompare(String(b.id)))[0] || {}).id || me.id;
   const ownerIdOf = x => x.userId || legacyOwnerId;
-  const uCity = uid => { const u = users.find(x => x.id === uid); return (u && u.city) || ""; };
-  const kassaLabel = k => `${k.city ? cityName(notes, k.city) + " · " : ""}${k.name || "?"} · ${ROLES[k.role] || k.role || ""}`;
+  const cityOf = u => (u && (u.city || (u.cities || [])[0])) || ""; // у «Своего набора» город лежит только в cities
+  const uCity = uid => cityOf(users.find(x => x.id === uid));
+  const kassaLabel = k => `${cityOf(k) ? cityName(notes, cityOf(k)) + " · " : ""}${k.name || "?"} · ${ROLES[k.role] || k.role || ""}`;
   // Фильтр по городу: при переключении города владелец видит кассы только этого города
   // (свою кассу — всегда). У человека берём cities[] или город; без города (напр. другой директор) — не привязан к городу.
   const kassaInCity = k => {
@@ -5543,7 +5544,8 @@ function CashboxTab({ cashbox = [], users = [], notes = [], me = {}, myRecord = 
   };
   // Касса есть, если её завели (hasKassa) ИЛИ в ней уже есть записи: деньги не должны пропадать с экрана из-за пометки в карточке
   const withRecords = new Set(cashbox.map(x => x.userId).filter(Boolean));
-  const hasKassa = u => !!u.hasKassa || withRecords.has(u.id);
+  // …или это «Свой набор разделов» с открытым разделом «Касса»
+  const hasKassa = u => !!u.hasKassa || withRecords.has(u.id) || (u.role === "custom" && !!(u.access || {}).cashbox);
   const noKassa = users.filter(u => !hasKassa(u) && (u.role === "rep" || u.role === "citymanager"));
   const kassaList = (isOwner
     ? users.filter(u => (hasKassa(u) || u.role === "director") && kassaInCity(u))
@@ -5565,7 +5567,11 @@ function CashboxTab({ cashbox = [], users = [], notes = [], me = {}, myRecord = 
   // 💸 ВСЕ траты сами попадают в «Расходы» (копию пишет сервер). Категория — для отчёта, по умолчанию «Прочее».
   const myCities = (me.cities && me.cities.length) ? me.cities : null; // менеджер — только свои города; директор — все
   const expCityOpts = citiesOf(notes).filter(c => !myCities || myCities.includes(c.id)).map(c => ({ value: c.id, label: c.name }));
-  const defExpCity = ownerId => uCity(ownerId) || (curCity !== "all" ? curCity : activeCity);
+  const defExpCity = ownerId => {
+    const o = users.find(x => x.id === ownerId);
+    if (o && o.role === "custom" && curCity !== "all" && (o.cities || []).includes(curCity)) return curCity; // городов несколько — трата в тот, что открыт
+    return uCity(ownerId) || (curCity !== "all" ? curCity : activeCity);
+  };
   const expCatOf = x => EXPENSE_CATS.includes(x.expCat) ? x.expCat : "Прочее";
   const openNew = d => { setEditItem(null); setDir(d); setForm({ date: TODAY(), amount: "", note: "", expCat: "Прочее", expCity: defExpCity(selId) }); setShowAdd(true); };
   const openEdit = x => { setEditItem(x); setDir(x.dir === "in" ? "in" : "out"); setForm({ date: x.date || TODAY(), amount: String(x.amount ?? ""), note: x.note || "", expCat: expCatOf(x), expCity: x.expCity || defExpCity(ownerIdOf(x)) }); setShowAdd(true); };
