@@ -38,6 +38,22 @@ export function verifyToken(token) {
   } catch { return null; }
 }
 
+// 🔑 Смена пароля закрывает старые входы: в карточке — pass_at (когда админ задал новый пароль), в токене — pa (каким
+// pass_at был при входе). Не совпали — вход старый. У кого пароль не меняли, обоих полей нет (0 = 0) — ничего не меняется.
+export const sessionOk = (u, me) => (Number(u.pa) || 0) === (Number(me.pass_at) || 0);
+// Проверка входа для функций вне data.js: подпись + человек не удалён + пароль не сменили. Роль — свежая, из карточки.
+// Вход недействителен — сама отвечает ошибкой и возвращает null.
+export async function requireUser(res, token) {
+  const u = verifyToken(token);
+  let me = null;
+  if (u) {
+    try { me = await dbGet("users", u.uid); }
+    catch { res.status(503).json({ error: "Нет связи с базой — попробуй ещё раз" }); return null; }
+  }
+  if (!u || !me || !sessionOk(u, me)) { res.status(401).json({ error: "Войдите заново" }); return null; }
+  return { ...u, role: me.role || u.role };
+}
+
 // Доступ к таблицам сервисным ключом (обходит RLS — поэтому только на сервере)
 // ВАЖНО: PostgREST/Supabase отдаёт максимум 1000 строк за один ответ. Раньше запрос был без
 // постраничности — большие таблицы (журнал входов, склад, заявки) молча ОБРЕЗАЛИСЬ до 1000,

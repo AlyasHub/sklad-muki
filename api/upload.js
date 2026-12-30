@@ -1,5 +1,5 @@
 // Загрузка фото через сервер (сервисный ключ). Браузер шлёт сжатый jpeg в base64.
-import { verifyToken, configured, SUPA_URL, SERVICE_KEY_RAW, dbGet, dbList } from "./_lib.js";
+import { requireUser, configured, SUPA_URL, SERVICE_KEY_RAW, dbGet, dbList } from "./_lib.js";
 
 // Роль берём из СВЕЖЕЙ карточки, как api/data.js: в токене она может быть старой. (Так и сломалось: водителя
 // перевели в бригадиры, а фото грузилось по старому токену «водитель» — до автопродления входа.)
@@ -32,8 +32,8 @@ export default async function handler(req, res) {
   if (!configured()) return res.status(500).json({ error: "Сервер не настроен" });
 
   const { token, orderId, dataUrl } = req.body || {};
-  const u = verifyToken(token);
-  if (!u) return res.status(401).json({ error: "Войдите заново" });
+  const u = await requireUser(res, token);
+  if (!u) return;
   if (!dataUrl || !orderId) return res.status(400).json({ error: "Нет файла" });
 
   try {

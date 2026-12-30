@@ -1,6 +1,6 @@
 // «Совет на неделю» — ИИ-рекомендация по закупу на основе статистики отгрузок.
 // Считает данные на сервере (секретный ключ) и просит Claude написать рекомендацию.
-import { verifyToken, dbList, configured } from "./_lib.js";
+import { requireUser, dbList, configured } from "./_lib.js";
 
 const WD = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
 const fmt = n => Math.round(Number(n) || 0).toLocaleString("ru-RU");
@@ -11,8 +11,9 @@ export default async function handler(req, res) {
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return res.status(500).json({ error: "Нет ANTHROPIC_API_KEY" });
 
-  const u = verifyToken((req.body || {}).token);
-  if (!u || !["director", "viewer"].includes(u.role)) return res.status(403).json({ error: "Только для администратора и директора" });
+  const u = await requireUser(res, (req.body || {}).token);
+  if (!u) return;
+  if (!["director", "viewer"].includes(u.role)) return res.status(403).json({ error: "Только для администратора и директора" });
 
   try {
     const [orders, stock, clients] = await Promise.all([dbList("orders"), dbList("stock"), dbList("clients")]);

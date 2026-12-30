@@ -34,18 +34,19 @@ function decodeToken(t) {
 }
 
 async function apiData(op, table, extra = {}) {
+  const sent = authToken; // запоздавший ответ на запрос со старым входом не должен стереть или подменить уже новый вход
   const res = await fetch("/api/data", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: authToken, op, table, ...extra }),
+    body: JSON.stringify({ token: sent, op, table, ...extra }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401) setAuthToken(null);
+    if (res.status === 401 && authToken === sent) setAuthToken(null);
     throw new Error(data.error || "Ошибка сервера");
   }
   // Автопродление входа: сервер прислал свежий токен (старый скоро истечёт) — тихо обновляем
-  if (data.fresh_token) setAuthToken(data.fresh_token);
+  if (data.fresh_token && authToken === sent) setAuthToken(data.fresh_token);
   return data;
 }
 async function dbGetAll(table) { return (await apiData("list", table)).rows || []; }
@@ -5197,6 +5198,7 @@ function UsersTab({ users, drivers, logins = [], notes = [], reload, currentUser
             <Inp label="Имя" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="Асхат" />
             <Inp label="Логин" value={form.username} onChange={e => setForm({ ...form, username: e.target.value })} placeholder="ashat" />
             <Inp label={editId ? "Новый пароль (пусто = не менять)" : "Пароль"} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} placeholder={editId ? "оставь пустым чтобы не менять" : ""} />
+            {editId && form.password && <p className="text-xs text-amber-700">После сохранения на всех телефонах, где уже вошли под этим логином, приложение попросит новый пароль.</p>}
             <Sel label="Роль" value={form.role} onChange={e => setForm({ ...form, role: e.target.value })} options={roleOptions.map(([v, l]) => ({ value: v, label: l }))} />
             {form.role === "brigadir" && (<>
               <Sel label="Карточка бригадира (для зарплаты)" value={form.driverId} onChange={e => setForm({ ...form, driverId: e.target.value })} options={[{ value: "", label: "➕ Создать нового бригадира" }, ...freeBrigadirCards.map(d => ({ value: d.id, label: d.name }))]} />

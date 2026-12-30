@@ -3,7 +3,7 @@
 // чтобы он никогда не попадал в браузерный код. Промпт строится здесь, на сервере,
 // поэтому этот endpoint умеет только разбирать заявки на муку — его нельзя использовать для чего-то ещё.
 
-import { verifyToken, claudeJson } from "./_lib.js";
+import { requireUser, claudeJson } from "./_lib.js";
 
 // 🔤 Расшифровка сокращений клиентов ДО отправки в ИИ (владелец 09.12.2026: ИИ путал «вс» с воскресеньем,
 // «высш» иногда ставил первым). Границы слова — через буквы: \b в JS кириллицу не видит.
@@ -140,7 +140,7 @@ export default async function handler(req, res) {
 
   // Требуем вход: без валидного токена не тратим Anthropic-ключ (иначе endpoint можно
   // дёргать анонимно и накручивать счёт на наш ключ). Токен приходит из приложения в теле.
-  if (!verifyToken((req.body || {}).token)) return res.status(401).json({ error: "Войдите заново" });
+  if (!(await requireUser(res, (req.body || {}).token))) return; // сама отвечает 401
 
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return res.status(500).json({ error: "ANTHROPIC_API_KEY не настроен на сервере (добавь в Vercel → Settings → Environment Variables)" });

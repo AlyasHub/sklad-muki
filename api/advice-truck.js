@@ -1,6 +1,6 @@
 // «Что взять в фуру» — ИИ распределяет заданную вместимость фуры (кг) по сортам/фасовкам
 // на основе спроса и текущих остатков. Считает данные на сервере, ключ Anthropic — там же.
-import { verifyToken, dbList, configured } from "./_lib.js";
+import { requireUser, dbList, configured } from "./_lib.js";
 
 const fmt = n => Math.round(Number(n) || 0).toLocaleString("ru-RU");
 
@@ -11,8 +11,9 @@ export default async function handler(req, res) {
   if (!key) return res.status(500).json({ error: "Нет ANTHROPIC_API_KEY" });
 
   const body = req.body || {};
-  const u = verifyToken(body.token);
-  if (!u || u.role !== "director") return res.status(403).json({ error: "Только для директора" });
+  const u = await requireUser(res, body.token);
+  if (!u) return;
+  if (u.role !== "director") return res.status(403).json({ error: "Только для директора" });
   const capacity = Math.round(Number(body.capacity_kg) || 0);
   if (capacity <= 0) return res.status(400).json({ error: "Укажи вместимость фуры в кг" });
 

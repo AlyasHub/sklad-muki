@@ -1,6 +1,6 @@
 // Привратник базы. Все чтения/записи идут сюда. Проверяет токен и роль,
 // отдаёт только то, что роли положено. Водитель НЕ может прочитать клиентов/цены/чужие отгрузки.
-import { verifyToken, signToken, dbList, dbSelect, dbDeleteWhere, dbGet, dbFindBy, dbUpsert, dbDelete, configured, orderLinkSig, claudeJson, SYNC_OVERLAP, idsHash } from "./_lib.js";
+import { verifyToken, sessionOk, signToken, dbList, dbSelect, dbDeleteWhere, dbGet, dbFindBy, dbUpsert, dbDelete, configured, orderLinkSig, claudeJson, SYNC_OVERLAP, idsHash } from "./_lib.js";
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
@@ -130,6 +130,7 @@ export default async function handler(req, res) {
     // Пользователь удалён в «Доступе» → доступ закрыт сразу (при ближайшем запросе выкинет на вход)
     const me = await dbGet("users", u.uid); // точечно по id, не грузим всех пользователей
     if (!me) return res.status(401).json({ error: "Доступ закрыт администратором — войдите заново" });
+    if (!sessionOk(u, me)) return res.status(401).json({ error: "Пароль изменён — войдите с новым паролем" });
     // Права считаем по СВЕЖЕЙ карточке из базы (токен может устареть): роль, город(а).
     // Так изменения роли/городов действуют сразу, без ожидания перевыпуска токена.
     u.role = me.role || u.role;
@@ -201,7 +202,7 @@ export default async function handler(req, res) {
       if (coreFailed) return res.status(503).json({ error: "База временно недоступна — попробуйте через минуту" });
       // Автопродление входа: токену осталось меньше 7 дней — выдаём свежий, клиент тихо подхватит.
       // Пока человек пользуется приложением, его больше не выкинет на вход.
-      const fresh_token = (u.exp && u.exp - Date.now() < 7 * 864e5) ? signToken({ uid: u.uid, role: u.role, driverId: u.driverId || "", name: u.name, city: u.city || "", cities: u.cities || [], exp: Date.now() + 30 * 864e5 }) : null;
+      const fresh_token = (u.exp && u.exp - Date.now() < 7 * 864e5) ? signToken({ uid: u.uid, role: u.role, driverId: u.driverId || "", name: u.name, city: u.city || "", cities: u.cities || [], pa: u.pa || 0, exp: Date.now() + 30 * 864e5 }) : null;
       return res.status(200).json({ data: out, ...(proto2 ? { meta, delta: !!since } : {}), ...(fresh_token ? { fresh_token } : {}) });
     }
     await touchP;
@@ -376,7 +377,15 @@ ${list || "(пусто)"}
       return res.status(200).json({ from: out.from || "", to: out.to || "", rows: out.rows, total: Array.isArray(out.total) ? out.total : [], truncated });
     }
     if (op === "list") return res.status(200).json({ rows: await listFor(u, table) });
-    if (op === "upsert") { await upsertFor(u, table, item); return res.status(200).json({ ok: true }); }
+    if (op === "upsert") {
+      await upsertFor(u, table, item);
+      // админ сменил пароль себе: на остальных устройствах вход закрыт, а здесь — сразу новый, чтобы не выкинуло
+      if (table === "users" && item.id === u.uid && item.passhash) {
+        const now = await dbGet("users", u.uid);
+        if (now) return res.status(200).json({ ok: true, fresh_token: signToken({ uid: u.uid, role: u.role, driverId: u.driverId || "", name: u.name, city: u.city || "", cities: u.cities || [], pa: now.pass_at || 0, exp: Date.now() + 30 * 864e5 }) });
+      }
+      return res.status(200).json({ ok: true });
+    }
     if (op === "delete") { await deleteFor(u, table, id); return res.status(200).json({ ok: true }); }
     return res.status(400).json({ error: "Неизвестная операция" });
   } catch (e) {
@@ -681,6 +690,9 @@ function fixBranItem(table, item) {
 // Касса, один раз заведённая человеку, правкой карточки не снимается (кнопки «закрыть кассу» в приложении нет)
 const keepKassa = (ex, item) => ({ ...item, hasKassa: !!((ex && ex.hasKassa) || item.hasKassa) });
 
+// Когда задан пароль: пришёл новый хэш (админ ввёл пароль в «Доступе») — сейчас, иначе прежняя отметка из базы (не из браузера)
+const passAt = (ex, item) => (ex ? (item.passhash ? Date.now() : ex.pass_at) : undefined);
+
 async function upsertFor(u, table, item) {
   if (!item || !item.id) throw new Error("Нет данных");
   item = fixBranItem(table, item);
@@ -693,6 +705,7 @@ async function upsertFor(u, table, item) {
   }
   if (u.role === "director") {
     const existing = await dbGet(table, item.id); // точечно по id, не грузим всю таблицу
+    if (table === "users") item = { ...item, pass_at: passAt(existing, item) }; // новый пароль → старые входы закрываются
     if (table === "users" && !item.passhash) item = { ...item, passhash: existing?.passhash }; // без нового пароля — старый хэш
     // Форма «Доступа» присылает не все поля: остальное (касса hasKassa, last_seen…) берём из карточки. 30.12.2026: правка
     // пользователя стирала hasKassa — касса исчезала с экрана (Emran, Актау), хотя записи были целы.
@@ -812,7 +825,7 @@ async function upsertFor(u, table, item) {
       const passhash = item.passhash || ex?.passhash;
       if (!passhash) throw new Error("Задай пароль");
       const clean = {
-        id: item.id, name: item.name, username: item.username, passhash, role: item.role,
+        id: item.id, name: item.name, username: item.username, passhash, pass_at: passAt(ex, item), role: item.role,
         driverId: (item.role === "driver" || item.role === "brigadir") ? item.driverId : "",
         group_name: item.role === "rep" ? (item.group_name || "") : "",
         cities: item.role === "rep" ? cs : [], city: item.role === "rep" ? (cs[0] || "") : "",
