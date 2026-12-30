@@ -157,6 +157,7 @@ export default function ReportCharts({ Icon, rows, range, today, mix, clients, c
           <Card icon={ic("cash")} title="Продажи и расходы" note="Продажи — по цене отгрузки, даже если клиент ещё не заплатил">
             <Bars metric="rev" rows={[{ name: "Отгрузили на", v: money.rev, color: "var(--viz-bar)" }, { name: "Расходы", v: money.exp, color: "var(--viz-exp)" }]} />
             <div className="mt-3 pt-3 border-t border-gray-100 flex items-baseline justify-between text-sm"><span className="text-gray-600">Разница</span><b className={`font-display text-lg ${money.rev - money.exp < 0 ? "text-red-600" : "text-gray-800"}`}>{full(money.rev - money.exp, "rev")}</b></div>
+            <div className="text-xs text-gray-500 mt-1">Это не чистая прибыль: вычтены только траты из касс</div>
           </Card>
         )}
         {cats.length > 1 && <Card icon={ic("expense")} title="На что ушли расходы"><Bars rows={cats} color="var(--viz-exp)" metric="rev" /></Card>}
