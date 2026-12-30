@@ -162,7 +162,9 @@ export default async function handler(req, res) {
             if (newest.length >= 200) { const edge = newest[newest.length - 1].id; await dbDeleteWhere("logins", `id=lt.${encodeURIComponent(edge)}`); }
           } catch {}
         }
-        try { await dbUpsert("users", { ...me, last_seen: new Date().toISOString(), last_open_day: todayAstana }); } catch {}
+        // карточку перечитываем прямо перед записью: пока писали журнал, админ мог её изменить (завести кассу, сменить
+        // права) или удалить — старой копией не затираем и удалённого не воскрешаем
+        try { const cur = await dbGet("users", me.id); if (cur) await dbUpsert("users", { ...cur, last_seen: new Date().toISOString(), last_open_day: todayAstana }); } catch {}
       }
     })().catch(() => {});
     if (op === "loadAll") {
@@ -676,6 +678,9 @@ function fixBranItem(table, item) {
   return item;
 }
 
+// Касса, один раз заведённая человеку, правкой карточки не снимается (кнопки «закрыть кассу» в приложении нет)
+const keepKassa = (ex, item) => ({ ...item, hasKassa: !!((ex && ex.hasKassa) || item.hasKassa) });
+
 async function upsertFor(u, table, item) {
   if (!item || !item.id) throw new Error("Нет данных");
   item = fixBranItem(table, item);
@@ -689,6 +694,9 @@ async function upsertFor(u, table, item) {
   if (u.role === "director") {
     const existing = await dbGet(table, item.id); // точечно по id, не грузим всю таблицу
     if (table === "users" && !item.passhash) item = { ...item, passhash: existing?.passhash }; // без нового пароля — старый хэш
+    // Форма «Доступа» присылает не все поля: остальное (касса hasKassa, last_seen…) берём из карточки. 30.12.2026: правка
+    // пользователя стирала hasKassa — касса исчезала с экрана (Emran, Актау), хотя записи были целы.
+    if (table === "users") item = keepKassa(existing, { ...(existing || {}), ...item });
     if (table === "users") item = item.role === "custom" ? { ...item, access: cleanAccess(item.access) } : { ...item, access: undefined }; // разделы — только у «Своего набора»
     // Авторство: проставляем «кто добавил» только на новой записи; у существующей сохраняем оригинального автора
     if (existing?.created_by_name) {
@@ -787,7 +795,7 @@ async function upsertFor(u, table, item) {
     if (table === "users") {
       const allowed = ["brigadir", "driver", "rep"];
       const ex = await dbGet("users", item.id);
-      if (item.id === u.uid) { if (!ex) throw new Error("Нет прав"); return dbUpsert("users", { ...ex, hasKassa: !!item.hasKassa }); } // себе — только касса
+      if (item.id === u.uid) { if (!ex) throw new Error("Нет прав"); return dbUpsert("users", keepKassa(ex, { ...ex, hasKassa: item.hasKassa })); } // себе — только касса
       if (!allowed.includes(item.role)) throw new Error("Менеджер может заводить только бригадира, водителя или торгпреда");
       const drv = await dbList("drivers");
       const myDrvIds = new Set(drv.filter(d => inMy(d.city || "astana")).map(d => d.id));
@@ -808,7 +816,7 @@ async function upsertFor(u, table, item) {
         driverId: (item.role === "driver" || item.role === "brigadir") ? item.driverId : "",
         group_name: item.role === "rep" ? (item.group_name || "") : "",
         cities: item.role === "rep" ? cs : [], city: item.role === "rep" ? (cs[0] || "") : "",
-        hasKassa: !!item.hasKassa, dev: false, last_seen: ex?.last_seen,
+        hasKassa: !!(ex?.hasKassa || item.hasKassa), dev: false, last_seen: ex?.last_seen, last_open_day: ex?.last_open_day,
         seeGroups: Array.isArray(ex?.seeGroups) ? ex.seeGroups : [], // «чьих клиентов видит» задаёт только админ — менеджер не меняет
         created_by: ex?.created_by || u.uid, created_by_name: ex?.created_by_name || u.name,
       };

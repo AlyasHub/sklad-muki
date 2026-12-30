@@ -5541,8 +5541,12 @@ function CashboxTab({ cashbox = [], users = [], notes = [], me = {}, myRecord = 
     const cs = (k.cities && k.cities.length) ? k.cities : [k.city || DEFAULT_CITY]; // без города — считаем городом по умолчанию
     return cs.includes(curCity);
   };
+  // Касса есть, если её завели (hasKassa) ИЛИ в ней уже есть записи: деньги не должны пропадать с экрана из-за пометки в карточке
+  const withRecords = new Set(cashbox.map(x => x.userId).filter(Boolean));
+  const hasKassa = u => !!u.hasKassa || withRecords.has(u.id);
+  const noKassa = users.filter(u => !hasKassa(u) && (u.role === "rep" || u.role === "citymanager"));
   const kassaList = (isOwner
-    ? users.filter(u => (u.hasKassa || u.role === "director") && kassaInCity(u))
+    ? users.filter(u => (hasKassa(u) || u.role === "director") && kassaInCity(u))
     : ((myRecord && myRecord.id) ? [myRecord] : [{ id: me.id, name: me.name, role: me.role, city: (myRecord && myRecord.city) || "" }]))
     .slice().sort((a, b) => kassaLabel(a).localeCompare(kassaLabel(b)));
   const [selUid, setSelUid] = useState(me.id);
@@ -5676,8 +5680,8 @@ function CashboxTab({ cashbox = [], users = [], notes = [], me = {}, myRecord = 
         <Modal title="Создать кассу" onClose={() => setShowCreate(false)}>
           <div className="space-y-3">
             <p className="text-sm text-gray-500">Выбери, у кого будет касса. Она появится у этого человека, и он сможет вести приходы/расходы. У одного человека — одна касса.</p>
-            <Sel label="Кому" value={newKassaUid} onChange={e => setNewKassaUid(e.target.value)} options={[{ value: "", label: "— выбери работника —" }, ...users.filter(u => !u.hasKassa && (u.role === "rep" || u.role === "citymanager")).map(u => ({ value: u.id, label: kassaLabel(u) }))]} />
-            {users.filter(u => !u.hasKassa && (u.role === "rep" || u.role === "citymanager")).length === 0 && <p className="text-xs text-amber-600">Нет работников без кассы. Кассы заводятся торгпредам и менеджерам городов.</p>}
+            <Sel label="Кому" value={newKassaUid} onChange={e => setNewKassaUid(e.target.value)} options={[{ value: "", label: "— выбери работника —" }, ...noKassa.map(u => ({ value: u.id, label: kassaLabel(u) }))]} />
+            {noKassa.length === 0 && <p className="text-xs text-amber-600">Нет работников без кассы. Кассы заводятся торгпредам и менеджерам городов.</p>}
           </div>
           <div className="flex gap-2 mt-4"><Btn onClick={createKassa} disabled={!newKassaUid || saving}>{saving ? "Создаю…" : "Создать"}</Btn><Btn variant="secondary" onClick={() => setShowCreate(false)}>Отмена</Btn></div>
         </Modal>
@@ -9122,7 +9126,7 @@ export default function App() {
   const isCustom = user.role === "custom";
   const canE = t => isCustom && ((myRecord.access || {})[t] === "edit");
   const asRole = t => (canE(t) ? "citymanager" : user.role); // правит — экран ведёт себя как у менеджера города (сервер правит по тем же правилам)
-  const canSeeKassa = isDirector || user.role === "viewer" || !!myRecord.hasKassa || isCustom;
+  const canSeeKassa = isDirector || user.role === "viewer" || !!myRecord.hasKassa || isCustom || (data.cashbox || []).some(x => x.userId === user.id); // в своей кассе есть записи — раздел не прячем
   const allowedTabs = (isCustom ? customTabs(myRecord) : (TABS_BY_ROLE[user.role] || [])).filter(id => (id !== "revision" || isDev || isCityMgr) && (id !== "cashbox" || canSeeKassa));
   // 🏙 Мультигород: владелец переключает все города; менеджер — только свои (галочки в карточке).
   const cityList = citiesOf(data.notes);
